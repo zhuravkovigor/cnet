@@ -1,0 +1,108 @@
+import contextlib
+import sys
+import time
+
+from tcp_echo import connect, fd_count, running_server, wait_for_baseline
+
+
+HELLO = b"GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n"
+GREETING = b"Hello, CNet!\n"
+POST = b"POST /echo HTTP/1.1\r\nHost: localhost\r\n"
+
+
+def response(stream, head=False):
+    status_line = stream.readline().split(maxsplit=2)
+    assert len(status_line) >= 2 and status_line[0] == b"HTTP/1.1", status_line
+    headers = {}
+    while (line := stream.readline()) != b"\r\n":
+        assert line.endswith(b"\r\n"), line
+        field, value = line.split(b":", 1)
+        headers[field.lower()] = value.strip()
+    size = 0 if head else int(headers.get(b"content-length", b"0"))
+    body = stream.read(size)
+    assert len(body) == size
+    return int(status_line[1]), headers, body
+
+
+def check_pipeline(port):
+    with connect(port) as client, client.makefile("rb") as stream:
+        head = b"HEAD /hello?q=1 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        absolute = b"GET http://localhost/hello?term=C%32%33 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        client.sendall(head + absolute + HELLO * 220)
+        status, headers, body = response(stream, head=True)
+        assert status == 200 and int(headers[b"content-length"]) == len(GREETING) and body == b""
+        assert headers[b"date"].endswith(b" GMT")
+        for _ in range(221):
+            assert response(stream)[::2] == (200, GREETING)
+        client.sendall(b"GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: ClOsE\r\n\r\n")
+        status, headers, body = response(stream)
+        assert status == 200 and body == GREETING and headers[b"connection"] == b"close"
+        assert stream.read(1) == b""
+
+
+def check_bodies(port):
+    with connect(port) as client, client.makefile("rb") as stream:
+        payload = bytes(range(256)) * 32
+        client.sendall(POST + b"Content-Length: 8192\r\nExpect: 100-continue\r\n\r\n")
+        assert response(stream)[0] == 100
+        client.sendall(payload[:1700])
+        client.sendall(payload[1700:] + HELLO)
+        assert response(stream)[::2] == (200, payload)
+        assert response(stream)[::2] == (200, GREETING)
+
+        chunks = (POST + b"Transfer-Encoding: Chunked\r\n\r\n",
+                  b"4; charset=\"a\\\"b\"\r", b"\n\x00a\xffb\r\n3\r\n", b"cat\r\n0\r\n",
+                  b"X-Trailer: done\r", b"\n\r\n" + HELLO)
+        for chunk in chunks:
+            client.sendall(chunk)
+            time.sleep(0.003)
+        assert response(stream)[::2] == (200, b"\x00a\xffbcat")
+        assert response(stream)[::2] == (200, GREETING)
+
+
+def check_errors(port):
+    with connect(port) as client, client.makefile("rb") as stream:
+        client.sendall(b"GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n" + POST + b"\r\n")
+        assert response(stream)[0] == 404
+        assert response(stream)[0] == 200
+        client.sendall(b"POST /hello HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        status, headers, _ = response(stream)
+        assert status == 405 and headers[b"allow"] == b"GET, HEAD"
+
+    cases = (
+        (b"GET /hello HTTP/1.1\r\n\r\n", 400),
+        (b"GET /hello HTTP/1.0\r\n\r\n", 505),
+        (b"GET /hello HTTP/1.1\r\nHost: localhost\r\nX-Large: " + b"x" * 8200 + b"\r\n\r\n", 431),
+        (POST + b"Content-Length: 8193\r\n\r\n", 413),
+        (POST + b"Content-Length: 0\r\nContent-Length: 1\r\n\r\n", 400),
+        (POST + b"Transfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", 400),
+        (POST + b"Transfer-Encoding: chunked\r\n\r\n1\r\nx!\r\n", 400),
+        (POST + b"Expect: something-else\r\n\r\n", 417),
+    )
+    for request, expected in cases:
+        with connect(port) as client, client.makefile("rb") as stream:
+            client.sendall(request)
+            status, headers, _ = response(stream)
+            assert status == expected and headers[b"connection"] == b"close", (status, expected)
+
+
+def run(binary):
+    with running_server(binary) as (server, port):
+        baseline = fd_count(server.pid)
+        check_pipeline(port)
+        check_bodies(port)
+        check_errors(port)
+        for _ in range(64):
+            with connect(port) as client:
+                client.sendall(POST + b"Content-Length: 8192\r\n\r\naborted")
+        wait_for_baseline(server.pid, baseline)
+        with contextlib.ExitStack() as clients:
+            for _ in range(8):
+                clients.enter_context(connect(port)).sendall(POST)
+            server.terminate()
+            server.wait(timeout=5)
+        print("HTTP/1.1: routing, pipelining, body framing and shutdown passed")
+
+
+if __name__ == "__main__":
+    run(sys.argv[1])

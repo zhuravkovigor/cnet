@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+
+root=$(git rev-parse --show-toplevel)
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/cnet-pre-push.XXXXXXXX")
+tree=$scratch/tree
+
+cleanup() {
+    if [ -d "$tree" ]; then
+        git -C "$root" worktree remove --force "$tree"
+    fi
+    rm -f -- "$scratch/checked"
+    rmdir -- "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+touch "$scratch/checked"
+while read -r local_ref local_oid remote_ref remote_oid; do
+    case "$local_ref" in
+        '(delete)') continue ;;
+    esac
+    commit=$(git -C "$root" rev-parse --verify "$local_oid^{commit}")
+    if grep -Fxq "$commit" "$scratch/checked"; then
+        continue
+    fi
+    printf 'pre-push: checking %s (%s)\n' "$commit" "$remote_ref" >&2
+    git -C "$root" worktree add --quiet --detach "$tree" "$commit"
+    if ! make -C "$tree" verify </dev/null; then
+        printf 'pre-push: checks failed for %s\n' "$commit" >&2
+        exit 1
+    fi
+    git -C "$root" worktree remove --force "$tree"
+    printf '%s\n' "$commit" >> "$scratch/checked"
+done
