@@ -88,3 +88,21 @@ A JSON follow-up at 15,000 requests/s used three five-second trials per implemen
 The client records dispatch delay from the planned send time to the start of the HTTP call, then records round-trip time through response validation. For the slowest 1% of completed requests, it reports the median share of latency spent before dispatch. The server records handler time, final parsing and response construction through enqueue, and the time from enqueue until the response is handed to the TCP socket. Server percentiles are upper bounds from power-of-two histogram buckets and include warm-up. They do not include time waiting for the initial socket read or delivery to the client. Instrumentation is compiled out of the regular build.
 
 In the first instrumented JSON run, the three trials showed a median dispatch share of 98.1% to 99.6% within the slowest 1% of requests. Server-side p99 was at most 2.05 microseconds in the handler, 16.38 microseconds from final parsing through enqueue, and 65.53 microseconds from enqueue through socket write. Dispatch includes waiting for an earlier response on the same connection, so this measurement alone cannot identify what started the backlog.
+
+#### Effect of connection count
+
+An instrumented JSON sweep held the target at 15,000 requests/s and rotated the connection counts across nine five-second trials. The server used one physical core and the client used four other physical cores. Values below are medians across three trials per connection count.
+
+| Connections | Completed req/s | End-to-end p99 (ms) | Dispatch p99 (ms) | Unfinished (%) |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 14,997.6 | 4.13 | 3.20 | 0.02 |
+| 32 | 14,995.2 | 52.18 | 50.06 | 0.03 |
+| 64 | 14,991.2 | 31.78 | 27.53 | 0.06 |
+
+Across the nine trials, the handler p99 upper bound stayed at or below 4.10 microseconds. The load generator uses one Python process per connection, so this sweep increases both the number of connections and the number of client processes. A follow-up with a fixed number of client workers is needed to isolate the effect of connection count.
+
+```sh
+for connections in 16 32 64 32 64 16 64 16 32; do
+    make bench-http-timing BENCH_ARGS="--connections $connections --trials 1" || break
+done
+```
