@@ -5,8 +5,7 @@
 #error "CNet requires ISO C23"
 #endif
 
-#include <stddef.h>
-#include <stdint.h>
+#include <cnet/tcp.h>
 
 typedef struct cnet_http_server cnet_http_server;
 typedef struct cnet_http_request cnet_http_request;
@@ -37,6 +36,7 @@ typedef cnet_status (*cnet_http_handler)(const cnet_http_request *request,
                                          cnet_http_response *response, void *context);
 
 [[nodiscard]] cnet_http_server *cnet_http_server_create(void);
+[[nodiscard]] cnet_http_server *cnet_http_server_create_with_backend(cnet_io_backend backend);
 void cnet_http_server_destroy(cnet_http_server *server);
 
 /* Defaults are 10 s for headers, 30 s for the body and 15 s between requests.

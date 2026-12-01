@@ -540,6 +540,11 @@ static bool http_drain(cnet_tcp_connection *connection, void *context)
 
 cnet_http_server *cnet_http_server_create(void)
 {
+    return cnet_http_server_create_with_backend(CNET_IO_EPOLL);
+}
+
+cnet_http_server *cnet_http_server_create_with_backend(cnet_io_backend backend)
+{
     cnet_http_server *server = calloc(1, sizeof(*server));
     if (server == nullptr) {
         return nullptr;
@@ -550,7 +555,7 @@ cnet_http_server *cnet_http_server_create(void)
         .on_close = http_close,
         .on_drain = http_drain,
     };
-    server->transport = cnet_tcp_server_create(handlers, server);
+    server->transport = cnet_tcp_server_create_with_backend(handlers, server, backend);
     if (server->transport == nullptr) {
         const int error = errno;
         free(server);

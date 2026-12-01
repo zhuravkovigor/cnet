@@ -113,7 +113,10 @@ def report_trace(samples, traces):
 def run(args):
     server_cpu, clients = benchmark_cpus()
     servers = [("CNet", [args.cnet, "0"])]
-    if not args.diagnostics:
+    if args.compare_backends:
+        servers = [(backend, ["env", f"CNET_IO_BACKEND={backend}", args.cnet, "0"])
+                   for backend in ("epoll", "io_uring")]
+    elif not args.diagnostics:
         servers.extend([("Go", [args.go]), ("axum", [args.axum])])
     print(f"Server CPU {server_cpu}, client CPUs {clients}, {args.connections} connections",
           flush=True)
@@ -157,6 +160,7 @@ if __name__ == "__main__":
     parser.add_argument("go", nargs="?")
     parser.add_argument("axum", nargs="?")
     parser.add_argument("--diagnostics", action="store_true")
+    parser.add_argument("--compare-backends", action="store_true")
     parser.add_argument("--trace", action="store_true", help="trace one connection in diagnostic mode")
     parser.add_argument("--p99-budget-ms", type=float)
     parser.add_argument("--max-missed-pct", type=float, default=1.0)
@@ -170,7 +174,9 @@ if __name__ == "__main__":
         parser.error("use at least one connection and trial and at least 0.1 seconds per trial")
     if any(rate < 1 or rate > 1_000_000_000 for rate in args.rates):
         parser.error("each rate must be between 1 and 1,000,000,000 requests per second")
-    if not args.diagnostics and (args.go is None or args.axum is None):
+    if args.diagnostics and args.compare_backends:
+        parser.error("--compare-backends requires a regular build")
+    if not (args.diagnostics or args.compare_backends) and (args.go is None or args.axum is None):
         parser.error("provide Go and axum binaries for a comparison")
     if args.trace and not args.diagnostics:
         parser.error("--trace requires --diagnostics")

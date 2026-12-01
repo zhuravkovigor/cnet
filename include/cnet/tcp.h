@@ -11,6 +11,8 @@
 typedef struct cnet_tcp_server cnet_tcp_server;
 typedef struct cnet_tcp_connection cnet_tcp_connection;
 
+typedef enum { CNET_IO_EPOLL, CNET_IO_URING } cnet_io_backend;
+
 /* Callbacks run on the thread that polls the server. Returning false closes the connection.
  * Data is valid until the callback returns. The connection is valid through on_close. */
 typedef struct {
@@ -24,6 +26,10 @@ typedef struct {
 /* A server is owned by a single thread. Connection functions may be used from callbacks.
  * Creation requires on_data. Functions returning int report errors as -1 with errno set. */
 [[nodiscard]] cnet_tcp_server *cnet_tcp_server_create(cnet_tcp_handlers handlers, void *context);
+/* An explicit io_uring request fails with ENOTSUP if the build omits the backend. */
+[[nodiscard]] cnet_tcp_server *cnet_tcp_server_create_with_backend(cnet_tcp_handlers handlers,
+                                                                   void *context,
+                                                                   cnet_io_backend backend);
 void cnet_tcp_server_destroy(cnet_tcp_server *server);
 
 /* address is a numeric IPv4 address. Port zero selects a free port. */

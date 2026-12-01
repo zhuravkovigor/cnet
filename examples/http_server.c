@@ -96,10 +96,11 @@ int main(int argc, char *argv[])
         --argc;
     }
     uint16_t port;
-    if (!server_options(argc, argv, &port)) {
+    cnet_io_backend backend;
+    if (!server_options(argc, argv, &port) || !server_backend(&backend)) {
         return EXIT_FAILURE;
     }
-    cnet_http_server *server = cnet_http_server_create();
+    cnet_http_server *server = cnet_http_server_create_with_backend(backend);
     if (server == nullptr) {
         perror("HTTP server creation");
         return EXIT_FAILURE;

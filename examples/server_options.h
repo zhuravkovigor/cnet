@@ -1,11 +1,13 @@
 #ifndef CNET_EXAMPLE_SERVER_OPTIONS_H
 #define CNET_EXAMPLE_SERVER_OPTIONS_H
 
+#include <cnet/tcp.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static volatile sig_atomic_t stopping;
 
@@ -41,6 +43,21 @@ static bool server_options(int argc, char *argv[], uint16_t *port)
 static bool publish_port(uint16_t port)
 {
     return printf("%u\n", (unsigned int)port) >= 0 && fflush(stdout) != EOF;
+}
+
+static bool server_backend(cnet_io_backend *backend)
+{
+    const char *name = getenv("CNET_IO_BACKEND");
+    if (name == nullptr || strcmp(name, "epoll") == 0) {
+        *backend = CNET_IO_EPOLL;
+        return true;
+    }
+    if (strcmp(name, "io_uring") == 0) {
+        *backend = CNET_IO_URING;
+        return true;
+    }
+    fputs("CNET_IO_BACKEND must be epoll or io_uring\n", stderr);
+    return false;
 }
 
 #endif

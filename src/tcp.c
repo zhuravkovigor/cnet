@@ -10,6 +10,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef CNET_IO_URING_ENABLED
+#include <liburing.h>
+#endif
+
 enum {
     read_capacity = 8192,
     write_capacity = 16384,
@@ -33,6 +37,11 @@ struct cnet_tcp_connection {
     size_t written;
     size_t queued;
     unsigned char output[write_capacity];
+#ifdef CNET_IO_URING_ENABLED
+    bool pending;
+    bool retired;
+    unsigned char input[];
+#endif
 };
 
 struct cnet_tcp_server {
@@ -44,7 +53,18 @@ struct cnet_tcp_server {
     cnet_tcp_connection *connections;
     cnet_tcp_handlers handlers;
     void *context;
+#ifdef CNET_IO_URING_ENABLED
+    struct io_uring *ring;
+    size_t pending;
+#endif
 };
+
+#ifdef CNET_IO_URING_ENABLED
+static int ring_accept(cnet_tcp_server *server);
+static int ring_arm(cnet_tcp_server *server, cnet_tcp_connection *connection);
+static int ring_poll(cnet_tcp_server *server, int timeout_ms);
+static void ring_destroy(cnet_tcp_server *server);
+#endif
 
 static void close_on_error(int fd)
 {
@@ -73,6 +93,12 @@ static void disconnect(cnet_tcp_server *server, cnet_tcp_connection *connection)
 
 cnet_tcp_server *cnet_tcp_server_create(cnet_tcp_handlers handlers, void *context)
 {
+    return cnet_tcp_server_create_with_backend(handlers, context, CNET_IO_EPOLL);
+}
+
+cnet_tcp_server *cnet_tcp_server_create_with_backend(cnet_tcp_handlers handlers, void *context,
+                                                     cnet_io_backend backend)
+{
     if (handlers.on_data == nullptr) {
         errno = EINVAL;
         return nullptr;
@@ -81,20 +107,50 @@ cnet_tcp_server *cnet_tcp_server_create(cnet_tcp_handlers handlers, void *contex
     if (server == nullptr) {
         return nullptr;
     }
-    const int epoll_fd = epoll_create1(EPOLL_CLOEXEC);
-    if (epoll_fd == -1) {
-        const int error = errno;
-        free(server);
-        errno = error;
-        return nullptr;
-    }
     *server = (cnet_tcp_server){
-        .epoll_fd = epoll_fd,
+        .epoll_fd = -1,
         .listener = -1,
         .handlers = handlers,
         .context = context,
     };
-    return server;
+    int error;
+    switch (backend) {
+    case CNET_IO_EPOLL:
+        server->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+        if (server->epoll_fd != -1) {
+            return server;
+        }
+        error = errno;
+        break;
+    case CNET_IO_URING:
+#ifdef CNET_IO_URING_ENABLED
+        server->ring = malloc(sizeof(*server->ring));
+        if (server->ring == nullptr) {
+            error = errno;
+            break;
+        }
+        struct io_uring_params parameters = {0};
+        const int result = io_uring_queue_init_params(2048, server->ring, &parameters);
+        if (result == 0) {
+            const unsigned required = IORING_FEAT_EXT_ARG | IORING_FEAT_NODROP;
+            if ((parameters.features & required) == required) {
+                return server;
+            }
+            io_uring_queue_exit(server->ring);
+        }
+        free(server->ring);
+        error = result == 0 ? ENOTSUP : -result;
+#else
+        error = ENOTSUP;
+#endif
+        break;
+    default:
+        error = EINVAL;
+        break;
+    }
+    free(server);
+    errno = error;
+    return nullptr;
 }
 
 void cnet_tcp_server_destroy(cnet_tcp_server *server)
@@ -102,13 +158,20 @@ void cnet_tcp_server_destroy(cnet_tcp_server *server)
     if (server == nullptr) {
         return;
     }
+#ifdef CNET_IO_URING_ENABLED
+    if (server->ring != nullptr) {
+        ring_destroy(server);
+    }
+#endif
     if (server->listener != -1) {
         close(server->listener);
     }
     while (server->connections != nullptr) {
         disconnect(server, server->connections);
     }
-    close(server->epoll_fd);
+    if (server->epoll_fd != -1) {
+        close(server->epoll_fd);
+    }
     free(server);
 }
 
@@ -123,7 +186,8 @@ int cnet_tcp_listen(cnet_tcp_server *server, const char *address, uint16_t port)
         errno = EINVAL;
         return -1;
     }
-    const int listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP);
+    const int flags = SOCK_STREAM | SOCK_CLOEXEC | (server->epoll_fd != -1 ? SOCK_NONBLOCK : 0);
+    const int listener = socket(AF_INET, flags, IPPROTO_TCP);
     if (listener == -1) {
         return -1;
     }
@@ -132,11 +196,19 @@ int cnet_tcp_listen(cnet_tcp_server *server, const char *address, uint16_t port)
     if (setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == -1 ||
         bind(listener, (const struct sockaddr *)&binding, sizeof(binding)) == -1 ||
         listen(listener, SOMAXCONN) == -1 ||
-        epoll_ctl(server->epoll_fd, EPOLL_CTL_ADD, listener, &event) == -1) {
+        (server->epoll_fd != -1 &&
+         epoll_ctl(server->epoll_fd, EPOLL_CTL_ADD, listener, &event) == -1)) {
         close_on_error(listener);
         return -1;
     }
     server->listener = listener;
+#ifdef CNET_IO_URING_ENABLED
+    if (server->ring != nullptr && ring_accept(server) == -1) {
+        close_on_error(listener);
+        server->listener = -1;
+        return -1;
+    }
+#endif
     return 0;
 }
 
@@ -226,7 +298,13 @@ static int add_connection(cnet_tcp_server *server, int fd)
         close(fd);
         return 0;
     }
-    cnet_tcp_connection *connection = malloc(sizeof(*connection));
+    size_t extra = 0;
+#ifdef CNET_IO_URING_ENABLED
+    if (server->ring != nullptr) {
+        extra = read_capacity;
+    }
+#endif
+    cnet_tcp_connection *connection = malloc(sizeof(*connection) + extra);
     if (connection == nullptr) {
         close_on_error(fd);
         return -1;
@@ -242,6 +320,10 @@ static int add_connection(cnet_tcp_server *server, int fd)
     connection->queued = 0;
     connection->next = server->connections;
     connection->previous = nullptr;
+#ifdef CNET_IO_URING_ENABLED
+    connection->pending = false;
+    connection->retired = false;
+#endif
     if (server->connections != nullptr) {
         server->connections->previous = connection;
     }
@@ -255,6 +337,17 @@ static int add_connection(cnet_tcp_server *server, int fd)
         return 0;
     }
     struct epoll_event event = {.events = connection_interest(connection), .data.ptr = connection};
+#ifdef CNET_IO_URING_ENABLED
+    if (server->ring != nullptr) {
+        if (ring_arm(server, connection) == 0) {
+            return 0;
+        }
+        const int error = errno;
+        disconnect(server, connection);
+        errno = error;
+        return -1;
+    }
+#endif
     if (epoll_ctl(server->epoll_fd, EPOLL_CTL_ADD, fd, &event) == -1) {
         const int error = errno;
         disconnect(server, connection);
@@ -349,6 +442,171 @@ static int64_t monotonic_ms(void)
     return (int64_t)now.tv_sec * 1000 + (int64_t)now.tv_nsec / 1000000;
 }
 
+#ifdef CNET_IO_URING_ENABLED
+static struct io_uring_sqe *ring_entry(cnet_tcp_server *server, cnet_tcp_connection *connection)
+{
+    struct io_uring_sqe *entry = io_uring_get_sqe(server->ring);
+    if (entry == nullptr) {
+        errno = ENOBUFS;
+        return nullptr;
+    }
+    io_uring_sqe_set_data(entry, connection);
+    ++server->pending;
+    return entry;
+}
+
+static int ring_accept(cnet_tcp_server *server)
+{
+    struct io_uring_sqe *entry = ring_entry(server, nullptr);
+    if (entry == nullptr) {
+        return -1;
+    }
+    io_uring_prep_accept(entry, server->listener, nullptr, nullptr, SOCK_CLOEXEC);
+    return 0;
+}
+
+static int ring_arm(cnet_tcp_server *server, cnet_tcp_connection *connection)
+{
+    struct io_uring_sqe *entry = ring_entry(server, connection);
+    if (entry == nullptr) {
+        return -1;
+    }
+    if (connection->queued == 0) {
+        io_uring_prep_recv(entry, connection->fd, connection->input, read_capacity, 0);
+    } else {
+        io_uring_prep_send(entry, connection->fd, connection->output + connection->written,
+                           connection->queued - connection->written, MSG_NOSIGNAL);
+    }
+    connection->pending = true;
+    return 0;
+}
+
+static bool ring_dispatch(cnet_tcp_server *server, cnet_tcp_connection *connection, int result)
+{
+    if (result <= 0) {
+        return result == -EAGAIN || result == -EINTR;
+    }
+    if (connection->queued == 0) {
+        return server->handlers.on_data(connection, connection->input, (size_t)result,
+                                        server->context);
+    }
+    connection->written += (size_t)result;
+    if (connection->written != connection->queued) {
+        return true;
+    }
+    connection->written = 0;
+    connection->queued = 0;
+    return !connection->closing && (server->handlers.on_drain == nullptr ||
+                                    server->handlers.on_drain(connection, server->context));
+}
+
+static int ring_complete(cnet_tcp_server *server, cnet_tcp_connection *connection, int result,
+                         int64_t now)
+{
+    if (connection == nullptr) {
+        if (result < 0 && result != -EAGAIN && result != -EINTR && result != -ECONNABORTED) {
+            errno = -result;
+            return -1;
+        }
+        if (ring_accept(server) == -1) {
+            if (result >= 0) {
+                close_on_error(result);
+            }
+            return -1;
+        }
+        return result < 0 ? 0 : add_connection(server, result);
+    }
+    connection->pending = false;
+    if (connection->retired || (connection->deadline != 0 && connection->deadline <= now) ||
+        !ring_dispatch(server, connection, result) ||
+        (connection->closing && connection->queued == 0)) {
+        disconnect(server, connection);
+        return 0;
+    }
+    return ring_arm(server, connection);
+}
+
+static int ring_poll(cnet_tcp_server *server, int timeout_ms)
+{
+    struct io_uring_cqe *completion = nullptr;
+    struct __kernel_timespec timeout = {
+        .tv_sec = timeout_ms / 1000,
+        .tv_nsec = (timeout_ms % 1000) * 1000000LL,
+    };
+    const int result =
+        timeout_ms == 0
+            ? io_uring_submit(server->ring)
+            : io_uring_submit_and_wait_timeout(server->ring, &completion, 1,
+                                               timeout_ms < 0 ? nullptr : &timeout, nullptr);
+    if (result < 0 && result != -ETIME && result != -EINTR) {
+        errno = -result;
+        return -1;
+    }
+    const int64_t now = server->deadlines ? monotonic_ms() : 0;
+    if (now < 0) {
+        return -1;
+    }
+    struct io_uring_cqe *batch[event_batch];
+    const unsigned count = io_uring_peek_batch_cqe(server->ring, batch, event_batch);
+    for (unsigned index = 0; index < count; ++index) {
+        cnet_tcp_connection *connection = io_uring_cqe_get_data(batch[index]);
+        const int status = batch[index]->res;
+        io_uring_cqe_seen(server->ring, batch[index]);
+        --server->pending;
+        if (ring_complete(server, connection, status, now) == -1) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void ring_retire(cnet_tcp_connection *connection)
+{
+    /* The completion still owns the socket and its associated I/O buffer. */
+    connection->retired = true;
+    connection->deadline = 0;
+    shutdown(connection->fd, SHUT_RDWR);
+}
+
+static void ring_destroy(cnet_tcp_server *server)
+{
+    for (cnet_tcp_connection *connection = server->connections; connection != nullptr;
+         connection = connection->next) {
+        if (connection->pending) {
+            ring_retire(connection);
+        }
+    }
+    if (server->listener != -1 && server->pending != 0) {
+        /* Shutdown wakes a blocked accept. Cancel it too, including an unsubmitted accept. */
+        shutdown(server->listener, SHUT_RDWR);
+        struct io_uring_sqe *cancel = ring_entry(server, nullptr);
+        if (cancel != nullptr) {
+            io_uring_prep_cancel64(cancel, 0, 0);
+            io_uring_sqe_set_data64(cancel, UINT64_MAX);
+        }
+    }
+    while (server->pending != 0) {
+        struct io_uring_cqe *completion;
+        const int result =
+            io_uring_submit_and_wait_timeout(server->ring, &completion, 1, nullptr, nullptr);
+        if (result == -EINTR || result == -EAGAIN) {
+            continue;
+        }
+        if (result < 0) {
+            break;
+        }
+        const uint64_t data = io_uring_cqe_get_data64(completion);
+        if (data == 0 && completion->res >= 0) {
+            close(completion->res);
+        }
+        io_uring_cqe_seen(server->ring, completion);
+        --server->pending;
+    }
+    io_uring_queue_exit(server->ring);
+    free(server->ring);
+}
+#endif
+
 bool cnet_tcp_set_deadline(cnet_tcp_connection *connection, int timeout_ms)
 {
     const int64_t now = monotonic_ms();
@@ -377,7 +635,14 @@ static void expire_connections(cnet_tcp_server *server, int64_t now)
         cnet_tcp_connection *next = connection->next;
         if (connection->deadline != 0) {
             if (connection->deadline <= now) {
-                disconnect(server, connection);
+#ifdef CNET_IO_URING_ENABLED
+                if (connection->pending) {
+                    ring_retire(connection);
+                } else
+#endif
+                {
+                    disconnect(server, connection);
+                }
             } else if (server->earliest_deadline == 0 ||
                        connection->deadline < server->earliest_deadline) {
                 server->earliest_deadline = connection->deadline;
@@ -406,6 +671,19 @@ int cnet_tcp_poll(cnet_tcp_server *server, int timeout_ms)
             }
         }
     }
+#ifdef CNET_IO_URING_ENABLED
+    if (server->ring != nullptr) {
+        const int result = ring_poll(server, timeout_ms);
+        if (result == 0 && server->deadlines) {
+            const int64_t now = monotonic_ms();
+            if (now < 0) {
+                return -1;
+            }
+            expire_connections(server, now);
+        }
+        return result;
+    }
+#endif
     struct epoll_event events[event_batch];
     const int ready = epoll_wait(server->epoll_fd, events, event_batch, timeout_ms);
     if (ready == -1) {

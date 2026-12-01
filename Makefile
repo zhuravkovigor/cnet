@@ -9,14 +9,23 @@ ifeq ($(origin CC),default)
 CC := $(GCC)
 endif
 
-BUILD_DIR ?= build/release
 PROFILE_FLAGS ?= -O2 -g
+IO_URING ?= 0
+URING_CPPFLAGS ?=
+URING_LIBS ?= -luring
+ifeq ($(IO_URING),1)
+BUILD_DIR ?= build/uring/release
+BACKEND_CPPFLAGS := -DCNET_IO_URING_ENABLED $(URING_CPPFLAGS)
+BACKEND_LIBS := $(URING_LIBS)
+else
+BUILD_DIR ?= build/release
+endif
 C23_FLAGS := -std=c23 -pedantic-errors
 WARNINGS := -Wall -Wextra -Werror -Wformat=2 -Wformat-security -Wconversion \
 	-Wsign-conversion -Wshadow -Wstrict-prototypes -Wmissing-prototypes \
 	-Wcast-qual -Wcast-align -Wwrite-strings -Wundef -Wvla -Wswitch-enum \
 	-Wdouble-promotion -Wpointer-arith -Wbad-function-cast
-COMPILE_FLAGS = $(CPPFLAGS) -Iinclude $(CFLAGS) $(C23_FLAGS) $(WARNINGS) $(PROFILE_FLAGS)
+COMPILE_FLAGS = $(CPPFLAGS) $(BACKEND_CPPFLAGS) -Iinclude $(CFLAGS) $(C23_FLAGS) $(WARNINGS) $(PROFILE_FLAGS)
 SANITIZER_FLAGS := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
 	-fno-sanitize-recover=all
 SANITIZER_ENV := ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:quarantine_size_mb=16 \
@@ -30,7 +39,8 @@ LIB_OBJECTS := $(BUILD_DIR)/src/tcp.o $(BUILD_DIR)/src/http.o $(BUILD_DIR)/src/h
 OBJECTS := $(LIB_OBJECTS) $(BUILD_DIR)/examples/tcp_echo.o $(BUILD_DIR)/examples/http_server.o
 
 .PHONY: all test format format-check check check-gcc check-clang verify hooks \
-	stress-smoke stress stress-tcp stress-http sanitizer-build bench bench-cnet bench-http bench-http-cnet bench-http-timing
+	stress-smoke stress stress-tcp stress-http sanitizer-build bench bench-cnet bench-http bench-http-cnet bench-http-timing \
+	test-io-uring bench-http-backends
 
 all: $(ECHO) $(HTTP)
 
@@ -42,14 +52,17 @@ $(LIBRARY): $(LIB_OBJECTS)
 	$(AR) rcs "$@" $^
 
 $(ECHO): $(BUILD_DIR)/examples/tcp_echo.o $(LIBRARY)
-	$(CC) $(PROFILE_FLAGS) $(LDFLAGS) $^ $(LDLIBS) -o "$@"
+	$(CC) $(PROFILE_FLAGS) $(LDFLAGS) $^ $(LDLIBS) $(BACKEND_LIBS) -o "$@"
 
 $(HTTP): $(BUILD_DIR)/examples/http_server.o $(LIBRARY)
-	$(CC) $(PROFILE_FLAGS) $(LDFLAGS) $^ $(LDLIBS) -o "$@"
+	$(CC) $(PROFILE_FLAGS) $(LDFLAGS) $^ $(LDLIBS) $(BACKEND_LIBS) -o "$@"
 
 test: $(ECHO) $(HTTP)
 	$(PYTHON) tests/tcp_echo.py "$(ECHO)"
 	$(PYTHON) tests/http_server.py "$(HTTP)"
+
+test-io-uring:
+	CNET_IO_BACKEND=io_uring $(MAKE) IO_URING=1 BUILD_DIR=build/uring/test test
 
 format:
 	$(CLANG_FORMAT) -i $(SOURCES) $(HEADERS)
@@ -121,6 +134,11 @@ bench-http-timing:
 	$(MAKE) BUILD_DIR=build/bench/timing PROFILE_FLAGS='-O3 -DNDEBUG -DCNET_HTTP_TIMING' build/bench/timing/http-server
 	$(PYTHON) benchmarks/http_bench.py build/bench/timing/http-server --diagnostics \
 		--scenarios json --rates 15000 --seconds 5 $(BENCH_ARGS)
+
+bench-http-backends:
+	$(MAKE) IO_URING=1 BUILD_DIR=build/uring/bench PROFILE_FLAGS='-O3 -DNDEBUG' build/uring/bench/http-server
+	$(PYTHON) benchmarks/http_bench.py build/uring/bench/http-server --compare-backends \
+		--scenarios json --rates 25000 30000 $(BENCH_ARGS)
 
 hooks:
 	git config --local core.hooksPath .githooks

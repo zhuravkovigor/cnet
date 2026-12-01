@@ -14,6 +14,26 @@ make
 
 The HTTP example listens on `127.0.0.1`. `GET /hello` returns a greeting, and `POST /echo` returns the request body. Run `./build/release/tcp-echo 8080` to try the TCP echo server. Both examples accept port `0` to select an available port, print the bound port, and handle `SIGINT` and `SIGTERM`.
 
+### Optional io_uring backend
+
+Both backends use the Linux TCP stack and the same HTTP implementation. The default build uses epoll. To enable io_uring, install the liburing development package and build with `IO_URING=1`. The io_uring example build selects epoll unless you set `CNET_IO_BACKEND=io_uring`.
+
+```sh
+make IO_URING=1
+CNET_IO_BACKEND=io_uring ./build/uring/release/http-server 8080
+make test-io-uring
+```
+
+Applications can select a backend through `cnet_tcp_server_create_with_backend` or `cnet_http_server_create_with_backend`. An explicit io_uring request returns an error when the build or kernel cannot support it. The backend requires kernel support for extended ring arguments and lossless completion queues. It submits asynchronous accept, receive, and send operations. Each connection has at most one active operation, and its buffers remain valid until completion.
+
+Compare both backends in the same binary with the same load settings:
+
+```sh
+make bench-http-backends BENCH_ARGS='--rates 15000 25000 30000 --seconds 3 --trials 3 --p99-budget-ms 20 --max-missed-pct 1'
+```
+
+On the local Linux 6.12 test host with liburing 2.9, both backends completed about 29,996 JSON requests/s at the 30,000 requests/s step. Median p99 was 6.06 ms for epoll and 45.78 ms for io_uring. Epoll met the budget in all trials at 30,000 requests/s, while io_uring passed through 25,000. Epoll remains the default.
+
 HTTP routes match by method and exact path. A `GET` route also handles `HEAD` when no explicit `HEAD` route exists. The server reads `Content-Length` and chunked request bodies incrementally. The request header section and decoded request body each have an 8 KiB limit. Handlers build responses with up to 8 KiB of buffered body data. Each TCP or HTTP server uses a single event loop.
 
 HTTP closes connections after 10 seconds for request headers, 30 seconds for the request body, or 15 seconds waiting for the next request or for a response to drain. These are elapsed-time limits. Receiving another fragment does not extend a deadline. Set the limits with `cnet_http_set_timeouts` before listening. The example accepts an optional second argument in milliseconds to set all three limits.

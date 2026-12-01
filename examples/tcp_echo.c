@@ -28,11 +28,13 @@ static int serve(cnet_tcp_server *server, uint16_t port)
 int main(int argc, char *argv[])
 {
     uint16_t port;
-    if (!server_options(argc, argv, &port)) {
+    cnet_io_backend backend;
+    if (!server_options(argc, argv, &port) || !server_backend(&backend)) {
         return EXIT_FAILURE;
     }
 
-    cnet_tcp_server *server = cnet_tcp_server_create((cnet_tcp_handlers){.on_data = echo}, nullptr);
+    cnet_tcp_server *server =
+        cnet_tcp_server_create_with_backend((cnet_tcp_handlers){.on_data = echo}, nullptr, backend);
     if (server == nullptr) {
         perror("server creation");
         return EXIT_FAILURE;
