@@ -28,9 +28,10 @@ Use `cnet_http_response_stream` to send a chunked HTTP/1.1 response larger than 
 | `make check` | Check formatting, build with strict GCC and Clang diagnostics, run static analysis, and run TCP and HTTP integration tests |
 | `make stress-smoke` | Run a short TCP stress test and the HTTP tests with ASan, UBSan, and LSan |
 | `make verify` | Run `make check` and `make stress-smoke` |
-| `make stress` | Run the extended local TCP stress test for 300 seconds |
+| `make stress` | Run the extended local TCP and HTTP stress tests for 300 seconds each |
+| `make stress-tcp` / `make stress-http` | Run one extended test locally |
 
-Run `make stress STRESS_SECONDS=60` to change the local test duration. The test covers slow readers, connection resets, and graceful shutdown. It checks that the open file descriptor count returns to baseline after each wave of connections and tracks RSS after warm-up.
+Run `make stress-http STRESS_SECONDS=60` to try the extended HTTP test. Four concurrent workers send pipelined keep-alive requests, upload chunked bodies, and read or interrupt streamed responses. The TCP test covers slow readers and connection resets. Both tests check that open file descriptors return to baseline after each wave. They fail if the server's RSS varies by more than 32 MiB after warm-up or a sanitizer reports an error on shutdown. GitHub Actions runs the short checks through `make verify`.
 
 `make hooks` enables the versioned `pre-push` hook in the current clone. The hook runs `make verify` in a separate worktree for each distinct commit being pushed. GitHub Actions runs `make verify` on pull requests and pushes to `main`. To enforce checks on GitHub, protect `main` and require pull requests and a passing `Verify C23` check.
 

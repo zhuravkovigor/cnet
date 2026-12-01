@@ -1,8 +1,8 @@
+import argparse
 import contextlib
-import sys
 import time
 
-from tcp_echo import connect, fd_count, running_server, wait_for_baseline
+from tcp_echo import connect, exercise_waves, fd_count, running_server, wait_for_baseline
 
 
 HELLO = b"GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n"
@@ -176,5 +176,50 @@ def run(binary):
         print("HTTP/1.1: header, body and keep-alive deadlines released connections")
 
 
+def stress_wave(port, deadline):
+    cycles = 0
+    while time.monotonic() < deadline:
+        started = time.monotonic()
+        with connect(port) as client, client.makefile("rb") as wire:
+            post = POST + b"Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+            client.sendall(HELLO + post + STREAM)
+            assert response(wire)[::2] == (200, GREETING)
+            assert response(wire)[::2] == (200, b"abc")
+            status, headers, _ = response(wire, head=True)
+            assert status == 200 and headers[b"transfer-encoding"] == b"chunked"
+            if cycles % 8 == 0:
+                read_stream(wire)
+                client.sendall(HELLO)
+                assert response(wire)[::2] == (200, GREETING)
+            else:
+                count = int(wire.readline(), 16)
+                assert 0 < count <= 8192 and wire.read(1) == b"x"
+        cycles += 1
+        pause = min(started + 0.05, deadline) - time.monotonic()
+        if pause > 0:
+            time.sleep(pause)
+    return cycles
+
+
+def stress(binary, seconds):
+    with running_server(binary) as (server, port):
+        baseline = fd_count(server.pid)
+        exercise_waves(server, port, seconds, baseline, stress_wave, "HTTP keep-alive/stream")
+        with connect(port) as client, client.makefile("rb") as wire:
+            client.sendall(STREAM)
+            assert response(wire, head=True)[0] == 200
+            server.terminate()
+            server.wait(timeout=5)
+
+
 if __name__ == "__main__":
-    run(sys.argv[1])
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary")
+    parser.add_argument("--stress-seconds", type=int, default=0)
+    args = parser.parse_args()
+    if args.stress_seconds < 0:
+        parser.error("--stress-seconds must be nonnegative")
+    if args.stress_seconds:
+        stress(args.binary, args.stress_seconds)
+    else:
+        run(args.binary)

@@ -107,6 +107,10 @@ def exercise(server, port, seconds):
         return
 
     check_slow_reader(port)
+    exercise_waves(server, port, seconds, baseline, churn, "TCP echo/reset")
+
+
+def exercise_waves(server, port, seconds, baseline, workload, name):
     start = time.monotonic()
     deadline = start + seconds
     warmup = min(seconds / 2, max(1, seconds / 10))
@@ -115,19 +119,20 @@ def exercise(server, port, seconds):
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         while (now := time.monotonic()) < deadline:
             next_sample = min(now + 1, deadline)
-            jobs = [pool.submit(churn, port, next_sample) for _ in range(4)]
+            jobs = [pool.submit(workload, port, next_sample) for _ in range(4)]
             cycles += sum(job.result() for job in jobs)
             wait_for_baseline(server.pid, baseline)
             if time.monotonic() - start >= warmup:
                 samples.append(resident_kib(server.pid))
 
     # Allow allocator and sanitizer overhead after warmup, while catching sustained growth.
-    if samples and max(samples) - min(samples) > 32 * 1024:
-        raise AssertionError(f"server RSS grew by more than 32 MiB: {min(samples)}–{max(samples)} KiB")
-    summary = f"Stress: {cycles} echo/reset cycles, descriptors returned to {baseline}"
-    if samples:
-        summary += f", RSS KiB {samples[0]}–{samples[-1]}"
-    print(summary)
+    if cycles == 0 or not samples:
+        raise AssertionError("stress run did not complete a workload wave after warm-up")
+    low, high = min(samples), max(samples)
+    if high - low > 32 * 1024:
+        raise AssertionError(f"server RSS varied by more than 32 MiB: {low}–{high} KiB")
+    print(f"Stress: {cycles} {name} cycles, descriptors returned to {baseline}, "
+          f"RSS KiB {low}–{high} after warm-up")
 
 
 @contextlib.contextmanager

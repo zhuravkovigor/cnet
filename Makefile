@@ -29,7 +29,7 @@ LIB_OBJECTS := $(BUILD_DIR)/src/tcp.o $(BUILD_DIR)/src/http.o $(BUILD_DIR)/src/h
 OBJECTS := $(LIB_OBJECTS) $(BUILD_DIR)/examples/tcp_echo.o $(BUILD_DIR)/examples/http_server.o
 
 .PHONY: all test format format-check check check-gcc check-clang verify hooks \
-	stress-smoke stress sanitizer-build bench bench-cnet
+	stress-smoke stress stress-tcp stress-http sanitizer-build bench bench-cnet
 
 all: $(ECHO) $(HTTP)
 
@@ -77,8 +77,13 @@ stress-smoke: sanitizer-build
 	$(SANITIZER_ENV) $(PYTHON) tests/http_server.py build/sanitized/http-server
 
 STRESS_SECONDS ?= 300
-stress: sanitizer-build
+stress: stress-tcp stress-http
+
+stress-tcp: sanitizer-build
 	$(SANITIZER_ENV) $(PYTHON) tests/tcp_echo.py build/sanitized/tcp-echo --stress-seconds "$(STRESS_SECONDS)"
+
+stress-http: sanitizer-build
+	$(SANITIZER_ENV) $(PYTHON) tests/http_server.py build/sanitized/http-server --stress-seconds "$(STRESS_SECONDS)"
 
 verify: check stress-smoke
 
