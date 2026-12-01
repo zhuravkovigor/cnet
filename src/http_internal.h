@@ -15,6 +15,13 @@ typedef struct {
     cnet_http_slice value;
 } http_field;
 
+typedef struct {
+    cnet_http_stream_read read;
+    cnet_http_stream_release release;
+    void *context;
+    bool close;
+} http_stream;
+
 struct cnet_http_request {
     cnet_http_method method;
     cnet_http_slice path;
@@ -51,6 +58,7 @@ typedef struct {
     bool idle;
     char input[http_input_capacity];
     char decoded[http_body_limit];
+    http_stream stream;
 } http_parser;
 
 extern const char *const http_method_names[CNET_HTTP_UNKNOWN];

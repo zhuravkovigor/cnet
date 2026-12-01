@@ -32,6 +32,7 @@ struct cnet_http_response {
     size_t length;
     char content_type[content_type_capacity];
     char body[http_body_limit];
+    http_stream stream;
 };
 
 static cnet_status error_status(int error)
@@ -64,6 +65,9 @@ cnet_http_slice cnet_http_request_header(const cnet_http_request *request, const
 cnet_status cnet_http_response_bytes(cnet_http_response *response, unsigned status,
                                      const char *content_type, const void *body, size_t length)
 {
+    if (response->stream.read != nullptr) {
+        return error_status(EALREADY);
+    }
     if (status < 200 || status > 599 || content_type == nullptr ||
         (body == nullptr && length != 0) ||
         ((status == 204 || status == 205 || status == 304) && length != 0)) {
@@ -95,6 +99,29 @@ cnet_status cnet_http_response_text(cnet_http_response *response, unsigned statu
     }
     return cnet_http_response_bytes(response, status, "text/plain; charset=utf-8", text,
                                     strlen(text));
+}
+
+cnet_status cnet_http_response_stream(cnet_http_response *response, unsigned status,
+                                      const char *content_type, cnet_http_stream_read read,
+                                      cnet_http_stream_release release, void *context)
+{
+    if (read == nullptr || status == 204 || status == 205 || status == 304) {
+        return error_status(EINVAL);
+    }
+    const cnet_status result = cnet_http_response_bytes(response, status, content_type, nullptr, 0);
+    if (result == CNET_OK) {
+        response->stream = (http_stream){.read = read, .release = release, .context = context};
+    }
+    return result;
+}
+
+static void release_stream(http_stream *stream)
+{
+    const http_stream current = *stream;
+    *stream = (http_stream){0};
+    if (current.release != nullptr) {
+        current.release(current.context);
+    }
 }
 
 static const char *status_phrase(unsigned status)
@@ -160,7 +187,11 @@ static bool queue_response(cnet_tcp_connection *connection, const cnet_http_resp
 {
     const bool length_allowed = response->status != 204 && response->status != 304;
     char content_length[48] = "";
-    if (length_allowed) {
+    const bool streaming = response->stream.read != nullptr;
+    if (streaming) {
+        memcpy(content_length, "Transfer-Encoding: chunked\r\n",
+               sizeof("Transfer-Encoding: chunked\r\n"));
+    } else if (length_allowed) {
         const int written = snprintf(content_length, sizeof(content_length),
                                      "Content-Length: %zu\r\n", response->length);
         if (written < 0 || (size_t)written >= sizeof(content_length)) {
@@ -181,11 +212,11 @@ static bool queue_response(cnet_tcp_connection *connection, const cnet_http_resp
         return false;
     }
     if (cnet_tcp_send(connection, header, (size_t)length) == -1 ||
-        (!head && length_allowed &&
+        (!head && !streaming && length_allowed &&
          cnet_tcp_send(connection, response->body, response->length) == -1)) {
         return false;
     }
-    if (close) {
+    if (close && (!streaming || head)) {
         cnet_tcp_close_after_send(connection);
     }
     return true;
@@ -264,6 +295,7 @@ static bool advance(cnet_tcp_connection *connection, const cnet_http_server *ser
             response.status = 0;
             if (route->handler(&parser->request, &response, route->context) != CNET_OK ||
                 response.status == 0) {
+                release_stream(&response.stream);
                 response.status = 500;
                 response.length = 0;
                 response.content_type[0] = '\0';
@@ -274,6 +306,12 @@ static bool advance(cnet_tcp_connection *connection, const cnet_http_server *ser
         }
     }
     const bool queued = queue_response(connection, &response, head, close, allow);
+    if (queued && !head && response.stream.read != nullptr) {
+        parser->stream = response.stream;
+        parser->stream.close = close;
+    } else {
+        release_stream(&response.stream);
+    }
     if (queued && !close) {
         http_parser_consume(parser);
     }
@@ -291,7 +329,11 @@ static bool http_open(cnet_tcp_connection *connection, void *context)
 static void http_close(cnet_tcp_connection *connection, void *context)
 {
     (void)context;
-    free(cnet_tcp_connection_context(connection));
+    http_parser *parser = cnet_tcp_connection_context(connection);
+    if (parser != nullptr) {
+        release_stream(&parser->stream);
+        free(parser);
+    }
 }
 
 static bool http_data(cnet_tcp_connection *connection, const void *data, size_t length,
@@ -314,10 +356,41 @@ static bool http_data(cnet_tcp_connection *connection, const void *data, size_t 
     return advance(connection, context);
 }
 
+static bool stream_next(cnet_tcp_connection *connection, http_stream *stream)
+{
+    char body[http_body_limit];
+    size_t length = 0;
+    if (stream->read(stream->context, body, sizeof(body), &length) != CNET_OK ||
+        length > sizeof(body)) {
+        return false;
+    }
+    if (length == 0) {
+        const bool close = stream->close;
+        release_stream(stream);
+        if (cnet_tcp_send(connection, "0\r\n\r\n", 5) == -1) {
+            return false;
+        }
+        if (close) {
+            cnet_tcp_close_after_send(connection);
+        }
+        return true;
+    }
+    char prefix[24];
+    const int count = snprintf(prefix, sizeof(prefix), "%zx\r\n", length);
+    return count > 0 && (size_t)count < sizeof(prefix) &&
+           cnet_tcp_send(connection, prefix, (size_t)count) == 0 &&
+           cnet_tcp_send(connection, body, length) == 0 &&
+           cnet_tcp_send(connection, "\r\n", 2) == 0;
+}
+
 static bool http_drain(cnet_tcp_connection *connection, void *context)
 {
     const cnet_http_server *server = context;
     http_parser *parser = cnet_tcp_connection_context(connection);
+    if (parser->stream.read != nullptr) {
+        return stream_next(connection, &parser->stream) &&
+               cnet_tcp_set_deadline(connection, server->timeouts.keep_alive_ms);
+    }
     if (parser->phase != http_request_line) {
         return advance(connection, server);
     }

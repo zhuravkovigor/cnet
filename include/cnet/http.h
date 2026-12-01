@@ -76,4 +76,18 @@ cnet_http_slice cnet_http_request_header(const cnet_http_request *request, const
 [[nodiscard]] cnet_status cnet_http_response_text(cnet_http_response *response, unsigned status,
                                                   const char *text);
 
+/* Fill up to capacity bytes and set written. Zero bytes with CNET_OK ends the stream.
+ * Runs on the event loop, so the producer must return promptly. */
+typedef cnet_status (*cnet_http_stream_read)(void *context, void *buffer, size_t capacity,
+                                             size_t *written);
+typedef void (*cnet_http_stream_release)(void *context);
+
+/* Sends a chunked response. After success, release (if provided) runs exactly once,
+ * including on HEAD, disconnect or producer error. Context must outlive the handler. */
+[[nodiscard]] cnet_status cnet_http_response_stream(cnet_http_response *response, unsigned status,
+                                                    const char *content_type,
+                                                    cnet_http_stream_read read,
+                                                    cnet_http_stream_release release,
+                                                    void *context);
+
 #endif

@@ -6,6 +6,7 @@ from tcp_echo import connect, fd_count, running_server, wait_for_baseline
 
 
 HELLO = b"GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n"
+STREAM = b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n"
 GREETING = b"Hello, CNet!\n"
 POST = b"POST /echo HTTP/1.1\r\nHost: localhost\r\n"
 
@@ -86,12 +87,53 @@ def check_errors(port):
             assert status == expected and headers[b"connection"] == b"close", (status, expected)
 
 
+def read_stream(wire):
+    total = 0
+    while True:
+        count = int(wire.readline(), 16)
+        if count == 0:
+            assert wire.read(2) == b"\r\n"
+            break
+        assert 0 < count <= 8192
+        assert wire.read(count) == b"x" * count
+        assert wire.read(2) == b"\r\n"
+        total += count
+    assert total == 8 * 1024 * 1024
+
+
+def check_stream(port):
+    with connect(port) as client, client.makefile("rb") as wire:
+        client.sendall(STREAM + HELLO)
+        status, headers, _ = response(wire, head=True)
+        assert status == 200 and headers[b"transfer-encoding"] == b"chunked"
+        assert b"content-length" not in headers
+        # The first stream remains unread while another client completes a request.
+        with connect(port) as other, other.makefile("rb") as other_wire:
+            other.sendall(HELLO)
+            assert response(other_wire)[::2] == (200, GREETING)
+        read_stream(wire)
+        assert response(wire)[::2] == (200, GREETING)
+        client.sendall(STREAM.replace(b"GET ", b"HEAD ", 1) + HELLO)
+        assert response(wire, head=True)[0] == 200
+        assert response(wire)[::2] == (200, GREETING)
+        client.sendall(STREAM)
+        assert response(wire, head=True)[0] == 200
+        # Closing while a producer is active must release its context.
+    with connect(port) as client, client.makefile("rb") as wire:
+        client.sendall(STREAM[:-2] + b"Connection: close\r\n\r\n")
+        status, headers, _ = response(wire, head=True)
+        assert status == 200 and headers[b"connection"] == b"close"
+        read_stream(wire)
+        assert wire.read(1) == b""
+
+
 def run(binary):
     with running_server(binary) as (server, port):
         baseline = fd_count(server.pid)
         check_pipeline(port)
         check_bodies(port)
         check_errors(port)
+        check_stream(port)
         for _ in range(64):
             with connect(port) as client:
                 client.sendall(POST + b"Content-Length: 8192\r\n\r\naborted")

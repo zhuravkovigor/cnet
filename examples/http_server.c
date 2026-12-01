@@ -2,6 +2,7 @@
 #include "server_options.h"
 #include <cnet/http.h>
 #include <limits.h>
+#include <string.h>
 
 static cnet_status hello(const cnet_http_request *request, cnet_http_response *response,
                          void *context)
@@ -19,11 +20,39 @@ static cnet_status echo(const cnet_http_request *request, cnet_http_response *re
                                     body.length);
 }
 
+static cnet_status read_stream(void *context, void *buffer, size_t capacity, size_t *written)
+{
+    size_t *remaining = context;
+    *written = *remaining < capacity ? *remaining : capacity;
+    memset(buffer, 'x', *written);
+    *remaining -= *written;
+    return CNET_OK;
+}
+
+static cnet_status stream(const cnet_http_request *request, cnet_http_response *response,
+                          void *context)
+{
+    (void)request;
+    (void)context;
+    size_t *remaining = malloc(sizeof(*remaining));
+    if (remaining == nullptr) {
+        return CNET_ERROR;
+    }
+    *remaining = 8 * 1024 * 1024;
+    const cnet_status result = cnet_http_response_stream(response, 200, "application/octet-stream",
+                                                         read_stream, free, remaining);
+    if (result != CNET_OK) {
+        free(remaining);
+    }
+    return result;
+}
+
 static cnet_status serve(cnet_http_server *server, uint16_t port)
 {
     static char greeting[] = "Hello, CNet!\n";
     if (cnet_http_route(server, CNET_HTTP_GET, "/hello", hello, greeting) != CNET_OK ||
         cnet_http_route(server, CNET_HTTP_POST, "/echo", echo, nullptr) != CNET_OK ||
+        cnet_http_route(server, CNET_HTTP_GET, "/stream", stream, nullptr) != CNET_OK ||
         cnet_http_listen(server, "127.0.0.1", port) != CNET_OK ||
         cnet_http_bound_port(server, &port) != CNET_OK || !publish_port(port)) {
         return CNET_ERROR;

@@ -18,6 +18,8 @@ HTTP routes match by method and exact path. A `GET` route also handles `HEAD` wh
 
 HTTP closes connections after 10 seconds for request headers, 30 seconds for the request body, or 15 seconds waiting for the next request or for a response to drain. These are elapsed-time limits. Receiving another fragment does not extend a deadline. Set the limits with `cnet_http_set_timeouts` before listening. The example accepts an optional second argument in milliseconds to set all three limits.
 
+Use `cnet_http_response_stream` to send a chunked HTTP/1.1 response larger than the buffered body limit. CNet requests up to 8 KiB from the producer after the previous chunk drains from the send queue. The producer runs on the event loop and must return promptly. A successful read of zero bytes ends the stream. A producer error closes the connection. CNet calls the optional release callback once when it finishes with the context. The example endpoint `GET /stream` sends 8 MiB.
+
 ## Checks
 
 | Command | Purpose |
