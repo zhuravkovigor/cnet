@@ -39,6 +39,16 @@ typedef cnet_status (*cnet_http_handler)(const cnet_http_request *request,
 [[nodiscard]] cnet_http_server *cnet_http_server_create(void);
 void cnet_http_server_destroy(cnet_http_server *server);
 
+/* Defaults are 10 s for headers, 30 s for the body and 15 s between requests.
+ * Set positive values in milliseconds before listen. */
+typedef struct {
+    int headers_ms;
+    int body_ms;
+    int keep_alive_ms;
+} cnet_http_timeouts;
+[[nodiscard]] cnet_status cnet_http_set_timeouts(cnet_http_server *server,
+                                                 cnet_http_timeouts timeouts);
+
 /* Routes are registered before listen. The exact path is copied and excludes the query. */
 [[nodiscard]] cnet_status cnet_http_route(cnet_http_server *server, cnet_http_method method,
                                           const char *path, cnet_http_handler handler,

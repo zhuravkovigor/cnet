@@ -48,6 +48,7 @@ typedef struct {
     bool has_length;
     bool chunked;
     bool expect;
+    bool idle;
     char input[http_input_capacity];
     char decoded[http_body_limit];
 } http_parser;

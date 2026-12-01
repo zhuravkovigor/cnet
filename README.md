@@ -16,6 +16,8 @@ The HTTP example listens on `127.0.0.1`. `GET /hello` returns a greeting, and `P
 
 HTTP routes match by method and exact path. A `GET` route also handles `HEAD` when no explicit `HEAD` route exists. The server reads `Content-Length` and chunked request bodies incrementally. The request header section and decoded request body each have an 8 KiB limit. Handlers build responses with up to 8 KiB of buffered body data. Each TCP or HTTP server uses a single event loop.
 
+HTTP closes connections after 10 seconds for request headers, 30 seconds for the request body, or 15 seconds waiting for the next request or for a response to drain. These are elapsed-time limits. Receiving another fragment does not extend a deadline. Set the limits with `cnet_http_set_timeouts` before listening. The example accepts an optional second argument in milliseconds to set all three limits.
+
 ## Checks
 
 | Command | Purpose |

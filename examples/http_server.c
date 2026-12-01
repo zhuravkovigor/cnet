@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "server_options.h"
 #include <cnet/http.h>
+#include <limits.h>
 
 static cnet_status hello(const cnet_http_request *request, cnet_http_response *response,
                          void *context)
@@ -37,6 +38,18 @@ static cnet_status serve(cnet_http_server *server, uint16_t port)
 
 int main(int argc, char *argv[])
 {
+    int timeout_ms = 0;
+    if (argc == 3) {
+        char *end;
+        errno = 0;
+        const long value = strtol(argv[2], &end, 10);
+        if (errno != 0 || end == argv[2] || *end != '\0' || value <= 0 || value > INT_MAX) {
+            fputs("TIMEOUT_MS must be a positive integer\n", stderr);
+            return EXIT_FAILURE;
+        }
+        timeout_ms = (int)value;
+        --argc;
+    }
     uint16_t port;
     if (!server_options(argc, argv, &port)) {
         return EXIT_FAILURE;
@@ -46,7 +59,14 @@ int main(int argc, char *argv[])
         perror("HTTP server creation");
         return EXIT_FAILURE;
     }
-    const cnet_status result = serve(server, port);
+    const cnet_http_timeouts timeouts = {timeout_ms, timeout_ms, timeout_ms};
+    cnet_status result = CNET_OK;
+    if (timeout_ms != 0) {
+        result = cnet_http_set_timeouts(server, timeouts);
+    }
+    if (result == CNET_OK) {
+        result = serve(server, port);
+    }
     if (result != CNET_OK) {
         perror("HTTP server");
     }

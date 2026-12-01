@@ -103,6 +103,36 @@ def run(binary):
             server.wait(timeout=5)
         print("HTTP/1.1: routing, pipelining, body framing and shutdown passed")
 
+    with running_server(binary, "500") as (server, port):
+        baseline = fd_count(server.pid)
+        with contextlib.ExitStack() as clients:
+            headers = clients.enter_context(connect(port))
+            headers.sendall(b"GET /hello HTTP/1.1\r\nHost: local")
+            fixed = clients.enter_context(connect(port))
+            fixed.sendall(POST + b"Content-Length: 4\r\n\r\na")
+            chunked = clients.enter_context(connect(port))
+            chunked.sendall(POST + b"Transfer-Encoding: chunked\r\n\r\n4\r\na")
+            idle = clients.enter_context(connect(port))
+            with idle.makefile("rb") as stream:
+                idle.sendall(HELLO)
+                assert response(stream)[::2] == (200, GREETING)
+                for client in (fixed, chunked):
+                    client.settimeout(1.5)
+                idle.settimeout(1.5)
+                for _ in range(4):
+                    time.sleep(0.09)
+                    headers.sendall(b"x")
+                headers.settimeout(0.30)
+                assert headers.recv(1) == b"", "partial headers kept the connection alive"
+                assert fixed.recv(1) == b"", "partial fixed body kept the connection alive"
+                assert chunked.recv(1) == b"", "partial chunk kept the connection alive"
+                assert stream.read(1) == b"", "keep-alive connection did not expire"
+            wait_for_baseline(server.pid, baseline)
+        with connect(port) as client, client.makefile("rb") as stream:
+            client.sendall(HELLO)
+            assert response(stream)[::2] == (200, GREETING)
+        print("HTTP/1.1: header, body and keep-alive deadlines released connections")
+
 
 if __name__ == "__main__":
     run(sys.argv[1])

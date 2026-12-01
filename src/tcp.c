@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include <cnet/tcp.h>
+#include "tcp_internal.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 enum {
@@ -25,6 +26,7 @@ struct cnet_tcp_connection {
     cnet_tcp_connection *previous;
     void *context;
     bool closing;
+    int64_t deadline;
     size_t written;
     size_t queued;
     unsigned char output[write_capacity];
@@ -33,6 +35,7 @@ struct cnet_tcp_connection {
 struct cnet_tcp_server {
     int epoll_fd;
     int listener;
+    bool deadlines;
     size_t connection_count;
     cnet_tcp_connection *connections;
     cnet_tcp_handlers handlers;
@@ -192,6 +195,7 @@ static int add_connection(cnet_tcp_server *server, int fd)
     connection->fd = fd;
     connection->context = nullptr;
     connection->closing = false;
+    connection->deadline = 0;
     connection->written = 0;
     connection->queued = 0;
     connection->next = server->connections;
@@ -289,16 +293,65 @@ static bool process_connection(const cnet_tcp_server *server, cnet_tcp_connectio
            epoll_ctl(server->epoll_fd, EPOLL_CTL_MOD, connection->fd, &event) == 0;
 }
 
+static int64_t monotonic_ms(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
+        return -1;
+    }
+    return (int64_t)now.tv_sec * 1000 + (int64_t)now.tv_nsec / 1000000;
+}
+
+bool cnet_tcp_set_deadline(cnet_tcp_connection *connection, int timeout_ms)
+{
+    const int64_t now = monotonic_ms();
+    if (now < 0) {
+        return false;
+    }
+    connection->deadline = now + timeout_ms;
+    return true;
+}
+
+void cnet_tcp_enable_deadlines(cnet_tcp_server *server) { server->deadlines = true; }
+
+static void expire_connections(cnet_tcp_server *server, int64_t now, int *timeout)
+{
+    cnet_tcp_connection *connection = server->connections;
+    while (connection != nullptr) {
+        cnet_tcp_connection *next = connection->next;
+        if (connection->deadline != 0) {
+            const int64_t remaining = connection->deadline - now;
+            if (remaining <= 0) {
+                disconnect(server, connection);
+            } else if (*timeout < 0 || remaining < *timeout) {
+                *timeout = (int)remaining;
+            }
+        }
+        connection = next;
+    }
+}
+
 int cnet_tcp_poll(cnet_tcp_server *server, int timeout_ms)
 {
     if (server->listener == -1 || timeout_ms < -1) {
         errno = EINVAL;
         return -1;
     }
+    if (server->deadlines) {
+        const int64_t now = monotonic_ms();
+        if (now < 0) {
+            return -1;
+        }
+        expire_connections(server, now, &timeout_ms);
+    }
     struct epoll_event events[event_batch];
     const int ready = epoll_wait(server->epoll_fd, events, event_batch, timeout_ms);
     if (ready == -1) {
         return errno == EINTR ? 0 : -1;
+    }
+    const int64_t now = server->deadlines ? monotonic_ms() : 0;
+    if (now < 0) {
+        return -1;
     }
     for (int index = 0; index < ready; ++index) {
         cnet_tcp_connection *connection = events[index].data.ptr;
@@ -310,9 +363,13 @@ int cnet_tcp_poll(cnet_tcp_server *server, int timeout_ms)
             if (accept_connections(server) == -1) {
                 return -1;
             }
-        } else if (!process_connection(server, connection, events[index].events)) {
+        } else if ((connection->deadline != 0 && connection->deadline <= now) ||
+                   !process_connection(server, connection, events[index].events)) {
             disconnect(server, connection);
         }
+    }
+    if (server->deadlines) {
+        expire_connections(server, now, &timeout_ms);
     }
     return 0;
 }

@@ -131,8 +131,8 @@ def exercise(server, port, seconds):
 
 
 @contextlib.contextmanager
-def running_server(binary):
-    server = subprocess.Popen([binary, "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def running_server(binary, *options):
+    server = subprocess.Popen([binary, "0", *options], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         if not select.select([server.stdout], [], [], 5)[0]:
             raise AssertionError("server did not start within 5 seconds")

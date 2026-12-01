@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "http_internal.h"
 
-#include <cnet/tcp.h>
+#include "tcp_internal.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +24,7 @@ struct cnet_http_server {
     http_route *routes;
     bool listening;
     bool stop;
+    cnet_http_timeouts timeouts;
 };
 
 struct cnet_http_response {
@@ -235,7 +236,14 @@ static bool advance(cnet_tcp_connection *connection, const cnet_http_server *ser
     if (parser->length == 0) {
         return true;
     }
+    const bool reading_headers =
+        parser->phase == http_request_line || parser->phase == http_headers;
     const unsigned status = http_parse(parser);
+    const bool reading_body = parser->phase != http_request_line && parser->phase != http_headers;
+    if (reading_headers && reading_body &&
+        !cnet_tcp_set_deadline(connection, server->timeouts.body_ms)) {
+        return false;
+    }
     if (status == 0) {
         return true;
     }
@@ -269,15 +277,15 @@ static bool advance(cnet_tcp_connection *connection, const cnet_http_server *ser
     if (queued && !close) {
         http_parser_consume(parser);
     }
-    return queued;
+    return queued && cnet_tcp_set_deadline(connection, server->timeouts.keep_alive_ms);
 }
 
 static bool http_open(cnet_tcp_connection *connection, void *context)
 {
-    (void)context;
+    const cnet_http_server *server = context;
     http_parser *parser = calloc(1, sizeof(*parser));
     cnet_tcp_connection_set_context(connection, parser);
-    return parser != nullptr;
+    return parser != nullptr && cnet_tcp_set_deadline(connection, server->timeouts.headers_ms);
 }
 
 static void http_close(cnet_tcp_connection *connection, void *context)
@@ -289,7 +297,14 @@ static void http_close(cnet_tcp_connection *connection, void *context)
 static bool http_data(cnet_tcp_connection *connection, const void *data, size_t length,
                       void *context)
 {
+    const cnet_http_server *server = context;
     http_parser *parser = cnet_tcp_connection_context(connection);
+    if (parser->idle) {
+        parser->idle = false;
+        if (!cnet_tcp_set_deadline(connection, server->timeouts.headers_ms)) {
+            return false;
+        }
+    }
     if (length > sizeof(parser->input) - parser->length) {
         const cnet_http_response response = {.status = 413};
         return queue_response(connection, &response, false, true, "");
@@ -301,7 +316,14 @@ static bool http_data(cnet_tcp_connection *connection, const void *data, size_t 
 
 static bool http_drain(cnet_tcp_connection *connection, void *context)
 {
-    return advance(connection, context);
+    const cnet_http_server *server = context;
+    http_parser *parser = cnet_tcp_connection_context(connection);
+    if (parser->phase != http_request_line) {
+        return advance(connection, server);
+    }
+    parser->idle = parser->length == 0;
+    const int timeout = parser->idle ? server->timeouts.keep_alive_ms : server->timeouts.headers_ms;
+    return cnet_tcp_set_deadline(connection, timeout) && advance(connection, server);
 }
 
 cnet_http_server *cnet_http_server_create(void)
@@ -323,7 +345,20 @@ cnet_http_server *cnet_http_server_create(void)
         errno = error;
         return nullptr;
     }
+    cnet_tcp_enable_deadlines(server->transport);
+    server->timeouts =
+        (cnet_http_timeouts){.headers_ms = 10000, .body_ms = 30000, .keep_alive_ms = 15000};
     return server;
+}
+
+cnet_status cnet_http_set_timeouts(cnet_http_server *server, cnet_http_timeouts timeouts)
+{
+    if (server->listening || timeouts.headers_ms <= 0 || timeouts.body_ms <= 0 ||
+        timeouts.keep_alive_ms <= 0) {
+        return error_status(EINVAL);
+    }
+    server->timeouts = timeouts;
+    return CNET_OK;
 }
 
 void cnet_http_server_destroy(cnet_http_server *server)
