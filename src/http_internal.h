@@ -62,6 +62,8 @@ typedef struct {
 #ifdef CNET_HTTP_TIMING
     uint64_t queued_ns;
     uint64_t read_ns;
+    uint64_t batch_ns;
+    uint64_t recv_ns;
     uint32_t trace_id;
 #endif
 } http_parser;

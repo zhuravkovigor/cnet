@@ -37,9 +37,13 @@ struct cnet_tcp_connection {
     size_t written;
     size_t queued;
     unsigned char output[write_capacity];
+#ifdef CNET_HTTP_TIMING
+    uint64_t recv_ns;
+#endif
 #ifdef CNET_IO_URING_ENABLED
     bool pending;
     bool retired;
+    void *input_target;
     unsigned char input[];
 #endif
 };
@@ -53,6 +57,12 @@ struct cnet_tcp_server {
     cnet_tcp_connection *connections;
     cnet_tcp_handlers handlers;
     void *context;
+    cnet_tcp_read_buffer read_buffer;
+#ifdef CNET_HTTP_TIMING
+    uint64_t batch_ns;
+    unsigned batch_index;
+    unsigned batch_count;
+#endif
 #ifdef CNET_IO_URING_ENABLED
     struct io_uring *ring;
     size_t pending;
@@ -300,7 +310,7 @@ static int add_connection(cnet_tcp_server *server, int fd)
     }
     size_t extra = 0;
 #ifdef CNET_IO_URING_ENABLED
-    if (server->ring != nullptr) {
+    if (server->ring != nullptr && server->read_buffer == nullptr) {
         extra = read_capacity;
     }
 #endif
@@ -320,9 +330,13 @@ static int add_connection(cnet_tcp_server *server, int fd)
     connection->queued = 0;
     connection->next = server->connections;
     connection->previous = nullptr;
+#ifdef CNET_HTTP_TIMING
+    connection->recv_ns = 0;
+#endif
 #ifdef CNET_IO_URING_ENABLED
     connection->pending = false;
     connection->retired = false;
+    connection->input_target = nullptr;
 #endif
     if (server->connections != nullptr) {
         server->connections->previous = connection;
@@ -374,14 +388,46 @@ static int accept_connections(cnet_tcp_server *server)
     return 0;
 }
 
+void cnet_tcp_set_read_buffer(cnet_tcp_server *server, cnet_tcp_read_buffer buffer)
+{
+    server->read_buffer = buffer;
+}
+
+#ifdef CNET_HTTP_TIMING
+uint64_t cnet_timing_now(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
+        return 0;
+    }
+    return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
+}
+
+cnet_tcp_read_timing cnet_tcp_read_timestamps(const cnet_tcp_connection *connection)
+{
+    const cnet_tcp_server *server = connection->server;
+    return (cnet_tcp_read_timing){server->batch_ns, connection->recv_ns, server->batch_index,
+                                  server->batch_count};
+}
+#endif
+
 static bool read_data(const cnet_tcp_server *server, cnet_tcp_connection *connection)
 {
     unsigned char buffer[read_capacity];
-    const ssize_t received = recv(connection->fd, buffer, sizeof(buffer), 0);
+    size_t capacity = sizeof(buffer);
+    void *target =
+        server->read_buffer == nullptr ? buffer : server->read_buffer(connection, &capacity);
+    if (target == nullptr || capacity == 0) {
+        return false;
+    }
+#ifdef CNET_HTTP_TIMING
+    connection->recv_ns = cnet_timing_now();
+#endif
+    const ssize_t received = recv(connection->fd, target, capacity, 0);
     if (received > 0) {
         connection->reading = true;
         const bool accepted =
-            server->handlers.on_data(connection, buffer, (size_t)received, server->context);
+            server->handlers.on_data(connection, target, (size_t)received, server->context);
         connection->reading = false;
         return accepted;
     }
@@ -467,12 +513,22 @@ static int ring_accept(cnet_tcp_server *server)
 
 static int ring_arm(cnet_tcp_server *server, cnet_tcp_connection *connection)
 {
+    size_t capacity = read_capacity;
+    if (connection->queued == 0) {
+        connection->input_target = server->read_buffer == nullptr
+                                       ? connection->input
+                                       : server->read_buffer(connection, &capacity);
+        if (connection->input_target == nullptr || capacity == 0) {
+            errno = ENOBUFS;
+            return -1;
+        }
+    }
     struct io_uring_sqe *entry = ring_entry(server, connection);
     if (entry == nullptr) {
         return -1;
     }
     if (connection->queued == 0) {
-        io_uring_prep_recv(entry, connection->fd, connection->input, read_capacity, 0);
+        io_uring_prep_recv(entry, connection->fd, connection->input_target, capacity, 0);
     } else {
         io_uring_prep_send(entry, connection->fd, connection->output + connection->written,
                            connection->queued - connection->written, MSG_NOSIGNAL);
@@ -487,7 +543,7 @@ static bool ring_dispatch(cnet_tcp_server *server, cnet_tcp_connection *connecti
         return result == -EAGAIN || result == -EINTR;
     }
     if (connection->queued == 0) {
-        return server->handlers.on_data(connection, connection->input, (size_t)result,
+        return server->handlers.on_data(connection, connection->input_target, (size_t)result,
                                         server->context);
     }
     connection->written += (size_t)result;
@@ -689,11 +745,18 @@ int cnet_tcp_poll(cnet_tcp_server *server, int timeout_ms)
     if (ready == -1) {
         return errno == EINTR ? 0 : -1;
     }
+#ifdef CNET_HTTP_TIMING
+    server->batch_ns = ready > 0 ? cnet_timing_now() : 0;
+    server->batch_count = (unsigned)ready;
+#endif
     const int64_t now = server->deadlines ? monotonic_ms() : 0;
     if (now < 0) {
         return -1;
     }
     for (int index = 0; index < ready; ++index) {
+#ifdef CNET_HTTP_TIMING
+        server->batch_index = (unsigned)index;
+#endif
         cnet_tcp_connection *connection = events[index].data.ptr;
         if (connection == nullptr) {
             if ((events[index].events & (EPOLLERR | EPOLLHUP)) != 0) {

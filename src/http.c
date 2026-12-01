@@ -18,6 +18,8 @@ enum { trace_capacity = 8192 };
 
 typedef struct {
     uint32_t id;
+    uint64_t batch_ns;
+    uint64_t recv_ns;
     uint64_t read_ns;
     uint64_t queued_ns;
     uint64_t sent_ns;
@@ -28,15 +30,6 @@ typedef struct {
     uint64_t count;
     uint64_t max;
 } timing_histogram;
-
-static uint64_t timing_now(void)
-{
-    struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
-        return 0;
-    }
-    return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
-}
 
 static void record_timing(timing_histogram *histogram, uint64_t start, uint64_t end)
 {
@@ -95,6 +88,9 @@ struct cnet_http_server {
     timing_histogram handler_time;
     timing_histogram service_time;
     timing_histogram queue_time;
+    timing_histogram batch_to_recv;
+    timing_histogram batch_first;
+    timing_histogram batch_last;
     timing_trace traces[trace_capacity];
     size_t trace_count;
 #endif
@@ -294,7 +290,7 @@ static bool queue_response(cnet_http_server *server, cnet_tcp_connection *connec
     const size_t body_length = !head && !streaming && length_allowed ? response->length : 0;
 #ifdef CNET_HTTP_TIMING
     http_parser *parser = cnet_tcp_connection_context(connection);
-    parser->queued_ns = timing_now();
+    parser->queued_ns = cnet_timing_now();
 #endif
     if (cnet_tcp_send_pair(connection, header, (size_t)length, response->body, body_length) == -1) {
         return false;
@@ -370,7 +366,7 @@ static bool advance(cnet_tcp_connection *connection, cnet_http_server *server)
         return true;
     }
 #ifdef CNET_HTTP_TIMING
-    const uint64_t service_started = timing_now();
+    const uint64_t service_started = cnet_timing_now();
 #endif
     const bool reading_headers =
         parser->phase == http_request_line || parser->phase == http_headers;
@@ -403,11 +399,11 @@ static bool advance(cnet_tcp_connection *connection, cnet_http_server *server)
         } else if (route != nullptr) {
             response.status = 0;
 #ifdef CNET_HTTP_TIMING
-            const uint64_t handler_started = timing_now();
+            const uint64_t handler_started = cnet_timing_now();
 #endif
             const cnet_status result = route->handler(&parser->request, &response, route->context);
 #ifdef CNET_HTTP_TIMING
-            record_timing(&server->handler_time, handler_started, timing_now());
+            record_timing(&server->handler_time, handler_started, cnet_timing_now());
 #endif
             if (result != CNET_OK || response.status == 0) {
                 release_stream(&response.stream);
@@ -459,13 +455,35 @@ static void http_close(cnet_tcp_connection *connection, void *context)
     }
 }
 
+static void *http_read_buffer(cnet_tcp_connection *connection, size_t *capacity)
+{
+    http_parser *parser = cnet_tcp_connection_context(connection);
+    const size_t available = sizeof(parser->input) - parser->length;
+    if (*capacity > available) {
+        *capacity = available;
+    }
+    return parser->input + parser->length;
+}
+
 static bool http_data(cnet_tcp_connection *connection, const void *data, size_t length,
                       void *context)
 {
+    (void)data;
     cnet_http_server *server = context;
     http_parser *parser = cnet_tcp_connection_context(connection);
 #ifdef CNET_HTTP_TIMING
-    parser->read_ns = timing_now();
+    parser->read_ns = cnet_timing_now();
+    const cnet_tcp_read_timing stamps = cnet_tcp_read_timestamps(connection);
+    parser->batch_ns = stamps.batch_ns;
+    parser->recv_ns = stamps.recv_ns;
+    record_timing(&server->batch_to_recv, stamps.batch_ns, stamps.recv_ns);
+    if (stamps.batch_count > 1) {
+        if (stamps.batch_index == 0) {
+            record_timing(&server->batch_first, stamps.batch_ns, stamps.recv_ns);
+        } else if (stamps.batch_index + 1 == stamps.batch_count) {
+            record_timing(&server->batch_last, stamps.batch_ns, stamps.recv_ns);
+        }
+    }
 #endif
     if (parser->idle) {
         parser->idle = false;
@@ -477,7 +495,6 @@ static bool http_data(cnet_tcp_connection *connection, const void *data, size_t 
         cnet_http_response response = {.status = 413};
         return queue_response(server, connection, &response, false, true, "");
     }
-    memcpy(parser->input + parser->length, data, length);
     parser->length += length;
     return advance(connection, context);
 }
@@ -515,11 +532,13 @@ static bool http_drain(cnet_tcp_connection *connection, void *context)
     http_parser *parser = cnet_tcp_connection_context(connection);
 #ifdef CNET_HTTP_TIMING
     if (parser->queued_ns != 0) {
-        const uint64_t now = timing_now();
+        const uint64_t now = cnet_timing_now();
         record_timing(&server->queue_time, parser->queued_ns, now);
         if (parser->trace_id != 0) {
-            server->traces[server->trace_count % trace_capacity] =
-                (timing_trace){parser->trace_id, parser->read_ns, parser->queued_ns, now};
+            server->traces[server->trace_count % trace_capacity] = (timing_trace){
+                parser->trace_id, parser->batch_ns,  parser->recv_ns,
+                parser->read_ns,  parser->queued_ns, now,
+            };
             ++server->trace_count;
             parser->trace_id = 0;
         }
@@ -562,6 +581,7 @@ cnet_http_server *cnet_http_server_create_with_backend(cnet_io_backend backend)
         errno = error;
         return nullptr;
     }
+    cnet_tcp_set_read_buffer(server->transport, http_read_buffer);
     cnet_tcp_enable_deadlines(server->transport);
     server->timeouts =
         (cnet_http_timeouts){.headers_ms = 10000, .body_ms = 30000, .keep_alive_ms = 15000};
@@ -587,12 +607,18 @@ void cnet_http_server_destroy(cnet_http_server *server)
     print_timing("handler", &server->handler_time);
     print_timing("service_to_queue", &server->service_time);
     print_timing("queue_to_socket", &server->queue_time);
+    print_timing("epoll_batch_to_recv", &server->batch_to_recv);
+    print_timing("epoll_first_in_batch", &server->batch_first);
+    print_timing("epoll_last_in_batch", &server->batch_last);
     const size_t first =
         server->trace_count > trace_capacity ? server->trace_count - trace_capacity : 0;
     for (size_t index = first; index < server->trace_count; ++index) {
         const timing_trace *trace = &server->traces[index % trace_capacity];
-        fprintf(stderr, "CNET_HTTP_TRACE,%" PRIu32 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
-                trace->id, trace->read_ns, trace->queued_ns, trace->sent_ns);
+        fprintf(stderr,
+                "CNET_HTTP_TRACE,%" PRIu32 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
+                ",%" PRIu64 "\n",
+                trace->id, trace->batch_ns, trace->recv_ns, trace->read_ns, trace->queued_ns,
+                trace->sent_ns);
     }
 #endif
     cnet_tcp_server_destroy(server->transport);

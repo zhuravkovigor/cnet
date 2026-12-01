@@ -36,6 +36,8 @@ On the local Linux 6.12 test host with liburing 2.9, both backends completed abo
 
 HTTP routes match by method and exact path. A `GET` route also handles `HEAD` when no explicit `HEAD` route exists. The server reads `Content-Length` and chunked request bodies incrementally. The request header section and decoded request body each have an 8 KiB limit. Handlers build responses with up to 8 KiB of buffered body data. Each TCP or HTTP server uses a single event loop.
 
+Both transport backends read HTTP input directly into the available part of the connection's parser buffer. The HTTP layer still compacts unconsumed bytes after a request and decodes chunked bodies into a separate buffer.
+
 HTTP closes connections after 10 seconds for request headers, 30 seconds for the request body, or 15 seconds waiting for the next request or for a response to drain. These are elapsed-time limits. Receiving another fragment does not extend a deadline. Set the limits with `cnet_http_set_timeouts` before listening. The example accepts an optional second argument in milliseconds to set all three limits.
 
 Use `cnet_http_response_stream` to send a chunked HTTP/1.1 response larger than the buffered body limit. CNet requests up to 8 KiB from the producer after the previous chunk drains from the send queue. The producer runs on the event loop and must return promptly. A successful read of zero bytes ends the stream. A producer error closes the connection. CNet calls the optional release callback once when it finishes with the context. The example endpoint `GET /stream` sends 8 MiB.
@@ -108,6 +110,17 @@ A JSON follow-up at 15,000 requests/s used three five-second trials per implemen
 The client records dispatch delay from the planned send time to the start of the HTTP call, then records round-trip time through response validation. For the slowest 1% of completed requests, it reports the median share of latency spent before dispatch. The server records handler time, final parsing and response construction through enqueue, and the time from enqueue until the response is handed to the TCP socket. Server percentiles are upper bounds from power-of-two histogram buckets and include warm-up. They do not include time waiting for the initial socket read or delivery to the client. Instrumentation is compiled out of the regular build.
 
 Run `make bench-http-timing BENCH_ARGS='--trace --seconds 3'` to correlate client and server timestamps on one connection. The trace shows its slowest completed request, the two immediately preceding requests, and the longest round trip among up to 32 preceding requests. The server keeps the most recent 8,192 tagged responses. Dispatch-to-read includes client-side request preparation, socket delivery, and any time before the server reads the request. Socket-to-completion includes client delivery and validation.
+
+For epoll, the trace also splits out time from the return of `epoll_wait` to the start of `recv`, and from `recv` to delivery of the bytes to HTTP. The first interval measures dispatch inside a ready-event batch. It excludes any wait before `epoll_wait` returned. The report separates successful reads at the first and last event positions in multi-event batches. Other backends report these epoll-specific fields as unavailable.
+
+In an alternating local comparison of direct HTTP reads on epoll, each row is the median of three three-second runs with 16 connections. Both versions completed about 14,998 and 29,996 requests/s at the respective rates.
+
+| Scheduled JSON req/s | Previous p99 (ms) | Direct-read p99 (ms) | Previous server CPU | Direct-read server CPU |
+| ---: | ---: | ---: | ---: | ---: |
+| 15,000 | 2.50 | 2.87 | 16.0% | 15.0% |
+| 30,000 | 7.75 | 5.13 | 29.3% | 28.7% |
+
+In three instrumented trials at 30,000 requests/s, the p99 upper bound for epoll dispatch was 16–66 microseconds across all reads, 0.51–1.02 microseconds at the first event position, and 262 microseconds at the last position. In the slowest traced request on the tagged connection from each trial, this step took 0.06–22.11 microseconds, while client dispatch delay was 8.30–9.66 milliseconds.
 
 #### Compare at a latency budget
 

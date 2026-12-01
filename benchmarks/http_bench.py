@@ -81,9 +81,11 @@ def report_timing(samples, stderr):
             print(f"server_{name},{count},{int(p99) / 1000:.2f},{int(maximum) / 1000:.2f}",
                   flush=True)
         elif line.startswith("CNET_HTTP_TRACE,"):
-            trace_id, read, queued, sent = map(int, line.split(",")[1:])
-            traces[trace_id] = (read, queued, sent)
-    if stages != {"handler", "service_to_queue", "queue_to_socket"}:
+            trace_id, *timestamps = map(int, line.split(",")[1:])
+            if len(timestamps) == 3:
+                timestamps = [0, 0, *timestamps]
+            traces[trace_id] = timestamps
+    if not {"handler", "service_to_queue", "queue_to_socket"}.issubset(stages):
         raise RuntimeError("server did not provide complete diagnostics")
     print(f"Median dispatch share within slowest 1%: {statistics.median(tail_dispatch):.1f}%",
           flush=True)
@@ -101,13 +103,17 @@ def report_trace(samples, traces):
     selected = {worst, *previous[-2:]}
     if previous:
         selected.add(max(previous, key=lambda trace_id: samples[trace_id][2]))
-    print("trace_id,dispatch_delay_us,dispatch_to_read_us,read_to_queue_us,"
+    print("trace_id,dispatch_delay_us,dispatch_to_read_us,epoll_batch_to_recv_us,"
+          "recv_to_read_us,read_to_queue_us,"
           "queue_to_socket_us,socket_to_completion_us", flush=True)
     for trace_id in sorted(selected):
         _, delay, round_trip, _, dispatch = samples[trace_id]
-        read, queued, sent = traces[trace_id]
-        stages = delay, read - dispatch, queued - read, sent - queued, dispatch + round_trip - sent
-        print(f"{trace_id}," + ",".join(f"{duration / 1000:.2f}" for duration in stages), flush=True)
+        batch, recv, read, queued, sent = traces[trace_id]
+        stages = (delay, read - dispatch, recv - batch if batch and recv else None,
+                  read - recv if recv else None, queued - read, sent - queued,
+                  dispatch + round_trip - sent)
+        print(f"{trace_id}," + ",".join("n/a" if value is None else f"{value / 1000:.2f}"
+                                      for value in stages), flush=True)
 
 
 def run(args):
