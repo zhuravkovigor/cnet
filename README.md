@@ -1,10 +1,10 @@
 # CNet
 
-CNet — серверная сетевая библиотека на ISO C23 для Linux. Публичные заголовки `include/cnet/tcp.h` и `include/cnet/http.h` описывают интерфейсы неблокирующего TCP и сервера HTTP/1.1, включая время жизни данных в обработчиках.
+CNet is an ISO C23 networking library for Linux. The public headers [cnet/tcp.h](include/cnet/tcp.h) and [cnet/http.h](include/cnet/http.h) define the nonblocking TCP and HTTP/1.1 server APIs and document how long data passed to callbacks remains valid.
 
-## Сборка
+## Build
 
-Понадобятся GNU Make, GCC 15 или новее, Clang 22 с runtime санитайзеров, clang-format 22 и Python 3. По умолчанию используются `gcc-15`, `clang-22` и `clang-format-22`. Их пути можно переопределить переменными `GCC`, `CLANG` и `CLANG_FORMAT`.
+Install GNU Make, GCC 15 or later, Clang 22 with the sanitizer runtimes, clang-format 22, and Python 3. The Makefile defaults to `gcc-15`, `clang-22`, and `clang-format-22`. Override those paths with `GCC`, `CLANG`, and `CLANG_FORMAT`.
 
 ```sh
 make hooks
@@ -12,37 +12,37 @@ make
 ./build/release/http-server 8080
 ```
 
-HTTP-пример слушает `127.0.0.1`: `GET /hello` возвращает приветствие, `POST /echo` возвращает тело запроса. Для TCP echo запустите `./build/release/tcp-echo 8080`. Оба примера принимают `0` для выбора свободного порта, печатают фактический порт и обрабатывают `SIGINT` и `SIGTERM`.
+The HTTP example listens on `127.0.0.1`. `GET /hello` returns a greeting, and `POST /echo` returns the request body. Run `./build/release/tcp-echo 8080` to try the TCP echo server. Both examples accept port `0` to select an available port, print the bound port, and handle `SIGINT` and `SIGTERM`.
 
-Маршрутизация HTTP выполняется по методу и точному пути, с автоматическим ответом `HEAD` для маршрута `GET`. Запросы с `Content-Length` и `Transfer-Encoding: chunked` читаются по частям. Ограничение секции заголовков и декодированного тела запроса — по 8 КиБ. Ответы формируются в обработчике и буферизуются до 8 КиБ. HTTP и TCP работают с одним циклом событий на сервер.
+HTTP routes match by method and exact path. A `GET` route also handles `HEAD` when no explicit `HEAD` route exists. The server reads `Content-Length` and chunked request bodies incrementally. The request header section and decoded request body each have an 8 KiB limit. Handlers build responses with up to 8 KiB of buffered body data. Each TCP or HTTP server uses a single event loop.
 
-## Проверки
+## Checks
 
-| Команда | Что запускает |
+| Command | Purpose |
 | --- | --- |
-| `make format` | Форматирование C-кода |
-| `make check` | Проверку формата, строгие сборки GCC и Clang, статический анализ и интеграционные тесты TCP и HTTP |
-| `make stress-smoke` | Короткий TCP-стресс-тест и HTTP-тесты под ASan, UBSan и LSan |
-| `make verify` | Обе обязательные проверки |
-| `make stress` | Локальный стресс-тест на 300 секунд |
+| `make format` | Format C source files |
+| `make check` | Check formatting, build with strict GCC and Clang diagnostics, run static analysis, and run TCP and HTTP integration tests |
+| `make stress-smoke` | Run a short TCP stress test and the HTTP tests with ASan, UBSan, and LSan |
+| `make verify` | Run `make check` and `make stress-smoke` |
+| `make stress` | Run the extended local TCP stress test for 300 seconds |
 
-Длительность локального теста задаётся командой `make stress STRESS_SECONDS=60`. Тест проверяет работу при медленном чтении, обрывах соединений и штатной остановке. Он также сверяет число открытых файловых дескрипторов после волн подключений и отслеживает RSS после прогрева.
+Run `make stress STRESS_SECONDS=60` to change the local test duration. The test covers slow readers, connection resets, and graceful shutdown. It checks that the open file descriptor count returns to baseline after each wave of connections and tracks RSS after warm-up.
 
-`make hooks` включает версионируемый `pre-push` в текущем клоне. Hook запускает `make verify` в отдельном рабочем дереве для каждого уникального SHA, который отправляется. GitHub Actions запускает `make verify` для pull request и push в `main`. Для обязательной проверки на GitHub настройте защиту `main` с проверкой `Verify C23` и слиянием через pull request.
+`make hooks` enables the versioned `pre-push` hook in the current clone. The hook runs `make verify` in a separate worktree for each distinct commit being pushed. GitHub Actions runs `make verify` on pull requests and pushes to `main`. To enforce checks on GitHub, protect `main` and require pull requests and a passing `Verify C23` check.
 
-## Сравнение TCP echo
+## TCP echo benchmark
 
-`make bench` собирает CNet, Go и Rust с оптимизациями и запускает сравнение локально. Нужны `go`, `rustc`, `taskset` и как минимум два доступных CPU. На каждый сервер выделяется один логический CPU, нагрузка работает на других. Реализация Go использует горутину на соединение, Rust — поток на соединение из стандартной библиотеки. Клиент проверяет каждый ответ, измеряет задержку и считает завершённые обмены. CSV выводит медианы по прогонам, загрузку CPU сервера и RSS.
+`make bench` builds optimized CNet, Go, and Rust echo servers and benchmarks them locally. It requires `go`, `rustc`, `taskset`, and at least two available logical CPUs. Each server runs on one logical CPU, while the load generator uses other CPUs. The Go implementation uses one goroutine per connection, and the Rust implementation uses one standard-library thread per connection. The client verifies each response, measures latency, and counts completed round trips. The CSV reports medians across trials for throughput, latency, server CPU usage, and RSS.
 
 ```sh
 make bench BENCH_ARGS='--connections 1 16 --size 64 --seconds 2 --trials 3'
 ```
 
-Первый локальный замер выполнен на Intel Core i7-13620H с GCC 15.3, Go 1.27.4 и Rust 1.85.1. Медиана трёх прогонов на сценарий.
+The first local run used an Intel Core i7-13620H with GCC 15.3, Go 1.27.4, and Rust 1.85.1. Each result is the median of three trials.
 
-| Соединения | CNet, обменов/с | Go, обменов/с | Rust, обменов/с |
+| Connections | CNet, round trips/s | Go, round trips/s | Rust, round trips/s |
 | ---: | ---: | ---: | ---: |
-| 1 | 49 517 | 46 620 | 45 442 |
-| 16 | 136 400 | 117 497 | 102 893 |
+| 1 | 49,517 | 46,620 | 45,442 |
+| 16 | 136,400 | 117,497 | 102,893 |
 
-Стенд измеряет TCP round trip на loopback с одним запросом в полёте на соединение. Для выводов о задержке HTTP и производительности при заданной частоте запросов нужен отдельный HTTP-стенд.
+The benchmark measures TCP round trips over loopback with one request in flight per connection. Measuring HTTP latency and throughput at a fixed request rate requires a separate benchmark.
