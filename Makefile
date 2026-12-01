@@ -30,7 +30,7 @@ LIB_OBJECTS := $(BUILD_DIR)/src/tcp.o $(BUILD_DIR)/src/http.o $(BUILD_DIR)/src/h
 OBJECTS := $(LIB_OBJECTS) $(BUILD_DIR)/examples/tcp_echo.o $(BUILD_DIR)/examples/http_server.o
 
 .PHONY: all test format format-check check check-gcc check-clang verify hooks \
-	stress-smoke stress stress-tcp stress-http sanitizer-build bench bench-cnet bench-http bench-http-cnet
+	stress-smoke stress stress-tcp stress-http sanitizer-build bench bench-cnet bench-http bench-http-cnet bench-http-timing
 
 all: $(ECHO) $(HTTP)
 
@@ -116,6 +116,11 @@ bench-http-cnet:
 bench-http: bench-http-cnet build/bench/go-http build/bench/axum/release/cnet-axum-bench
 	$(PYTHON) benchmarks/http_bench.py build/bench/cnet/http-server build/bench/go-http \
 		build/bench/axum/release/cnet-axum-bench $(BENCH_ARGS)
+
+bench-http-timing:
+	$(MAKE) BUILD_DIR=build/bench/timing PROFILE_FLAGS='-O3 -DNDEBUG -DCNET_HTTP_TIMING' build/bench/timing/http-server
+	$(PYTHON) benchmarks/http_bench.py build/bench/timing/http-server --diagnostics \
+		--scenarios json --rates 15000 --seconds 5 $(BENCH_ARGS)
 
 hooks:
 	git config --local core.hooksPath .githooks

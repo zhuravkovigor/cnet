@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 @contextlib.contextmanager
-def echo_server(command, cpu):
+def echo_server(command, cpu, diagnostics=None):
     with subprocess.Popen(
         ["taskset", "-c", str(cpu), *command],
         env=dict(os.environ, GOMAXPROCS="1"),
@@ -28,11 +28,15 @@ def echo_server(command, cpu):
         finally:
             if server.poll() is None:
                 server.terminate()
-                try:
-                    server.communicate(timeout=5)
-                except subprocess.TimeoutExpired:
-                    server.kill()
-                    server.communicate()
+            try:
+                _, stderr = server.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                _, stderr = server.communicate()
+            if diagnostics is not None:
+                diagnostics.append(stderr.decode(errors="replace"))
+                if server.returncode != 0:
+                    raise RuntimeError(f"instrumented server exit status {server.returncode}")
 
 
 def measure_connection(port, size, start, end, affinity):
@@ -71,8 +75,10 @@ def resident_kib(pid):
     raise RuntimeError("server RSS is unavailable")
 
 
-def measure(command, workloads, seconds, server_cpu, client_cpus, worker=measure_connection):
-    with echo_server(command, server_cpu) as (pid, port):
+def measure(command, workloads, seconds, server_cpu, client_cpus, worker=measure_connection,
+            report=None):
+    diagnostics = [] if report is not None else None
+    with echo_server(command, server_cpu, diagnostics) as (pid, port):
         with concurrent.futures.ProcessPoolExecutor(max_workers=len(workloads)) as pool:
             start = time.monotonic_ns() + 1_000_000_000
             end = start + int(seconds * 1_000_000_000)
@@ -86,6 +92,8 @@ def measure(command, workloads, seconds, server_cpu, client_cpus, worker=measure
     samples = sorted(sample for result in results for sample in result)
     if not samples:
         raise RuntimeError("load generator collected no samples")
+    if report is not None:
+        samples = report(samples, diagnostics[0])
     p50, p95, p99 = (samples[int((len(samples) - 1) * quantile)] / 1000
                      for quantile in (0.50, 0.95, 0.99))
     cpu_pct = 100 * (after - before) / os.sysconf("SC_CLK_TCK") / seconds

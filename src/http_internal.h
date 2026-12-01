@@ -59,6 +59,9 @@ typedef struct {
     char input[http_input_capacity];
     char decoded[http_body_limit];
     http_stream stream;
+#ifdef CNET_HTTP_TIMING
+    uint64_t queued_ns;
+#endif
 } http_parser;
 
 extern const char *const http_method_names[CNET_HTTP_UNKNOWN];

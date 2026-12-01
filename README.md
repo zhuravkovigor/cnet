@@ -80,3 +80,11 @@ A JSON follow-up at 15,000 requests/s used three five-second trials per implemen
 | --- | ---: | ---: | ---: |
 | Original placement | 10.96 | 8.92 | 26.16 |
 | Separate physical cores | 29.31 | 11.92 | 24.00 |
+
+### HTTP latency diagnostics
+
+`make bench-http-timing` builds an instrumented CNet server and runs three five-second JSON trials at 15,000 requests/s by default. Set `BENCH_ARGS` to override the rate, duration, or trial count.
+
+The client records dispatch delay from the planned send time to the start of the HTTP call, then records round-trip time through response validation. For the slowest 1% of completed requests, it reports the median share of latency spent before dispatch. The server records handler time, final parsing and response construction through enqueue, and the time from enqueue until the response is handed to the TCP socket. Server percentiles are upper bounds from power-of-two histogram buckets and include warm-up. They do not include time waiting for the initial socket read or delivery to the client. Instrumentation is compiled out of the regular build.
+
+In the first instrumented JSON run, the three trials showed a median dispatch share of 98.1% to 99.6% within the slowest 1% of requests. Server-side p99 was at most 2.05 microseconds in the handler, 16.38 microseconds from final parsing through enqueue, and 65.53 microseconds from enqueue through socket write. Dispatch includes waiting for an earlier response on the same connection, so this measurement alone cannot identify what started the backlog.

@@ -3,12 +3,67 @@
 
 #include "tcp_internal.h"
 #include <errno.h>
+#ifdef CNET_HTTP_TIMING
+#include <inttypes.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 enum { content_type_capacity = 128, response_header_capacity = 512 };
+
+#ifdef CNET_HTTP_TIMING
+typedef struct {
+    uint64_t buckets[64];
+    uint64_t count;
+    uint64_t max;
+} timing_histogram;
+
+static uint64_t timing_now(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
+        return 0;
+    }
+    return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
+}
+
+static void record_timing(timing_histogram *histogram, uint64_t start, uint64_t end)
+{
+    if (start == 0 || end < start) {
+        return;
+    }
+    const uint64_t elapsed = end - start;
+    size_t bucket = 0;
+    for (uint64_t value = elapsed; value > 1; value >>= 1) {
+        ++bucket;
+    }
+    ++histogram->buckets[bucket];
+    ++histogram->count;
+    if (elapsed > histogram->max) {
+        histogram->max = elapsed;
+    }
+}
+
+static void print_timing(const char *name, const timing_histogram *histogram)
+{
+    if (histogram->count == 0) {
+        return;
+    }
+    const uint64_t rank = histogram->count - histogram->count / 100;
+    uint64_t cumulative = 0;
+    for (size_t bucket = 0; bucket < 64; ++bucket) {
+        cumulative += histogram->buckets[bucket];
+        if (cumulative >= rank) {
+            const uint64_t upper = ((UINT64_C(1) << bucket) - 1) * 2 + 1;
+            fprintf(stderr, "CNET_HTTP_TIMING,%s,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n", name,
+                    histogram->count, upper, histogram->max);
+            return;
+        }
+    }
+}
+#endif
 
 typedef struct http_route http_route;
 struct http_route {
@@ -25,6 +80,11 @@ struct cnet_http_server {
     bool listening;
     bool stop;
     cnet_http_timeouts timeouts;
+#ifdef CNET_HTTP_TIMING
+    timing_histogram handler_time;
+    timing_histogram service_time;
+    timing_histogram queue_time;
+#endif
 };
 
 struct cnet_http_response {
@@ -261,12 +321,15 @@ static const http_route *match_route(const cnet_http_server *server,
     return request->method == CNET_HTTP_HEAD ? head_fallback : nullptr;
 }
 
-static bool advance(cnet_tcp_connection *connection, const cnet_http_server *server)
+static bool advance(cnet_tcp_connection *connection, cnet_http_server *server)
 {
     http_parser *parser = cnet_tcp_connection_context(connection);
     if (parser->length == 0) {
         return true;
     }
+#ifdef CNET_HTTP_TIMING
+    const uint64_t service_started = timing_now();
+#endif
     const bool reading_headers =
         parser->phase == http_request_line || parser->phase == http_headers;
     const unsigned status = http_parse(parser);
@@ -293,8 +356,14 @@ static bool advance(cnet_tcp_connection *connection, const cnet_http_server *ser
             response.status = 501;
         } else if (route != nullptr) {
             response.status = 0;
-            if (route->handler(&parser->request, &response, route->context) != CNET_OK ||
-                response.status == 0) {
+#ifdef CNET_HTTP_TIMING
+            const uint64_t handler_started = timing_now();
+#endif
+            const cnet_status result = route->handler(&parser->request, &response, route->context);
+#ifdef CNET_HTTP_TIMING
+            record_timing(&server->handler_time, handler_started, timing_now());
+#endif
+            if (result != CNET_OK || response.status == 0) {
                 release_stream(&response.stream);
                 response.status = 500;
                 response.length = 0;
@@ -306,6 +375,13 @@ static bool advance(cnet_tcp_connection *connection, const cnet_http_server *ser
         }
     }
     const bool queued = queue_response(connection, &response, head, close, allow);
+#ifdef CNET_HTTP_TIMING
+    if (queued) {
+        const uint64_t now = timing_now();
+        record_timing(&server->service_time, service_started, now);
+        parser->queued_ns = now;
+    }
+#endif
     if (queued && !head && response.stream.read != nullptr) {
         parser->stream = response.stream;
         parser->stream.close = close;
@@ -385,8 +461,14 @@ static bool stream_next(cnet_tcp_connection *connection, http_stream *stream)
 
 static bool http_drain(cnet_tcp_connection *connection, void *context)
 {
-    const cnet_http_server *server = context;
+    cnet_http_server *server = context;
     http_parser *parser = cnet_tcp_connection_context(connection);
+#ifdef CNET_HTTP_TIMING
+    if (parser->queued_ns != 0) {
+        record_timing(&server->queue_time, parser->queued_ns, timing_now());
+        parser->queued_ns = 0;
+    }
+#endif
     if (parser->stream.read != nullptr) {
         return stream_next(connection, &parser->stream) &&
                cnet_tcp_set_deadline(connection, server->timeouts.keep_alive_ms);
@@ -439,6 +521,11 @@ void cnet_http_server_destroy(cnet_http_server *server)
     if (server == nullptr) {
         return;
     }
+#ifdef CNET_HTTP_TIMING
+    print_timing("handler", &server->handler_time);
+    print_timing("service_to_queue", &server->service_time);
+    print_timing("queue_to_socket", &server->queue_time);
+#endif
     cnet_tcp_server_destroy(server->transport);
     while (server->routes != nullptr) {
         http_route *route = server->routes;
