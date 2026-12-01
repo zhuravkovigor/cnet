@@ -80,6 +80,8 @@ struct cnet_http_server {
     bool listening;
     bool stop;
     cnet_http_timeouts timeouts;
+    time_t date_second;
+    char date[48];
 #ifdef CNET_HTTP_TIMING
     timing_histogram handler_time;
     timing_histogram service_time;
@@ -222,28 +224,37 @@ static const char *status_phrase(unsigned status)
     }
 }
 
-static void format_date(char date[static 48])
+static const char *response_date(cnet_http_server *server)
 {
     static const char *const weekdays[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
     static const char *const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
                                          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
     const time_t now = time(nullptr);
-    struct tm utc;
-    if (now == (time_t)-1 || gmtime_r(&now, &utc) == nullptr || utc.tm_year < -1900 ||
-        utc.tm_year > 8099 || utc.tm_wday < 0 || utc.tm_wday > 6 || utc.tm_mon < 0 ||
-        utc.tm_mon > 11) {
-        return;
+    if (now == (time_t)-1) {
+        return "";
     }
-    const int written = snprintf(date, 48, "Date: %s, %02d %s %04d %02d:%02d:%02d GMT\r\n",
+    if (server->date[0] != '\0' && now == server->date_second) {
+        return server->date;
+    }
+    struct tm utc;
+    if (gmtime_r(&now, &utc) == nullptr || utc.tm_year < -1900 || utc.tm_year > 8099 ||
+        utc.tm_wday < 0 || utc.tm_wday > 6 || utc.tm_mon < 0 || utc.tm_mon > 11) {
+        return "";
+    }
+    const int written = snprintf(server->date, sizeof(server->date),
+                                 "Date: %s, %02d %s %04d %02d:%02d:%02d GMT\r\n",
                                  weekdays[utc.tm_wday], utc.tm_mday, months[utc.tm_mon],
                                  utc.tm_year + 1900, utc.tm_hour, utc.tm_min, utc.tm_sec);
-    if (written < 0 || written >= 48) {
-        date[0] = '\0';
+    if (written < 0 || (size_t)written >= sizeof(server->date)) {
+        server->date[0] = '\0';
     }
+    server->date_second = now;
+    return server->date;
 }
 
-static bool queue_response(cnet_tcp_connection *connection, const cnet_http_response *response,
-                           bool head, bool close, const char *allow)
+static bool queue_response(cnet_http_server *server, cnet_tcp_connection *connection,
+                           const cnet_http_response *response, bool head, bool close,
+                           const char *allow)
 {
     const bool length_allowed = response->status != 204 && response->status != 304;
     char content_length[48] = "";
@@ -258,8 +269,7 @@ static bool queue_response(cnet_tcp_connection *connection, const cnet_http_resp
             return false;
         }
     }
-    char date[48] = "";
-    format_date(date);
+    const char *date = response_date(server);
     char header[response_header_capacity];
     const bool has_type = response->content_type[0] != '\0';
     const bool has_allow = allow[0] != '\0';
@@ -334,7 +344,7 @@ static bool advance(cnet_tcp_connection *connection, cnet_http_server *server)
         parser->phase == http_request_line || parser->phase == http_headers;
     const unsigned status = http_parse(parser);
     const bool reading_body = parser->phase != http_request_line && parser->phase != http_headers;
-    if (reading_headers && reading_body &&
+    if ((status == 0 || status == 100) && reading_headers && reading_body &&
         !cnet_tcp_set_deadline(connection, server->timeouts.body_ms)) {
         return false;
     }
@@ -345,7 +355,11 @@ static bool advance(cnet_tcp_connection *connection, cnet_http_server *server)
         const char message[] = "HTTP/1.1 100 Continue\r\n\r\n";
         return cnet_tcp_send(connection, message, sizeof(message) - 1) == 0;
     }
-    cnet_http_response response = {.status = status};
+    cnet_http_response response;
+    response.status = status;
+    response.length = 0;
+    response.content_type[0] = '\0';
+    response.stream = (http_stream){0};
     char allow[CNET_HTTP_UNKNOWN * 10] = "";
     const bool head = parser->request.method == CNET_HTTP_HEAD;
     const bool close = status != 200 || parser->request.close;
@@ -374,7 +388,7 @@ static bool advance(cnet_tcp_connection *connection, cnet_http_server *server)
             allowed_methods(allow, allowed);
         }
     }
-    const bool queued = queue_response(connection, &response, head, close, allow);
+    const bool queued = queue_response(server, connection, &response, head, close, allow);
 #ifdef CNET_HTTP_TIMING
     if (queued) {
         const uint64_t now = timing_now();
@@ -415,7 +429,7 @@ static void http_close(cnet_tcp_connection *connection, void *context)
 static bool http_data(cnet_tcp_connection *connection, const void *data, size_t length,
                       void *context)
 {
-    const cnet_http_server *server = context;
+    cnet_http_server *server = context;
     http_parser *parser = cnet_tcp_connection_context(connection);
     if (parser->idle) {
         parser->idle = false;
@@ -425,7 +439,7 @@ static bool http_data(cnet_tcp_connection *connection, const void *data, size_t 
     }
     if (length > sizeof(parser->input) - parser->length) {
         const cnet_http_response response = {.status = 413};
-        return queue_response(connection, &response, false, true, "");
+        return queue_response(server, connection, &response, false, true, "");
     }
     memcpy(parser->input + parser->length, data, length);
     parser->length += length;

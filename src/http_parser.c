@@ -460,7 +460,11 @@ unsigned http_parse(http_parser *parser)
 void http_parser_consume(http_parser *parser)
 {
     const size_t remaining = parser->length - parser->cursor;
-    memmove(parser->input, parser->input + parser->cursor, remaining);
-    memset(parser, 0, offsetof(http_parser, input));
+    if (remaining != 0) {
+        memmove(parser->input, parser->input + parser->cursor, remaining);
+    }
+    memset(&parser->request, 0, offsetof(cnet_http_request, fields));
+    const size_t state_offset = offsetof(http_parser, phase);
+    memset((unsigned char *)parser + state_offset, 0, offsetof(http_parser, input) - state_offset);
     parser->length = remaining;
 }

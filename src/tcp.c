@@ -27,6 +27,7 @@ struct cnet_tcp_connection {
     void *context;
     bool closing;
     int64_t deadline;
+    cnet_tcp_server *server;
     size_t written;
     size_t queued;
     unsigned char output[write_capacity];
@@ -36,6 +37,7 @@ struct cnet_tcp_server {
     int epoll_fd;
     int listener;
     bool deadlines;
+    int64_t earliest_deadline;
     size_t connection_count;
     cnet_tcp_connection *connections;
     cnet_tcp_handlers handlers;
@@ -196,6 +198,7 @@ static int add_connection(cnet_tcp_server *server, int fd)
     connection->context = nullptr;
     connection->closing = false;
     connection->deadline = 0;
+    connection->server = server;
     connection->written = 0;
     connection->queued = 0;
     connection->next = server->connections;
@@ -309,22 +312,31 @@ bool cnet_tcp_set_deadline(cnet_tcp_connection *connection, int timeout_ms)
         return false;
     }
     connection->deadline = now + timeout_ms;
+    cnet_tcp_server *server = connection->server;
+    if (server->earliest_deadline == 0 || connection->deadline < server->earliest_deadline) {
+        server->earliest_deadline = connection->deadline;
+    }
     return true;
 }
 
 void cnet_tcp_enable_deadlines(cnet_tcp_server *server) { server->deadlines = true; }
 
-static void expire_connections(cnet_tcp_server *server, int64_t now, int *timeout)
+static void expire_connections(cnet_tcp_server *server, int64_t now)
 {
+    /* Moving or removing a deadline may leave a stale lower bound until it is reached. */
+    if (server->earliest_deadline == 0 || now < server->earliest_deadline) {
+        return;
+    }
+    server->earliest_deadline = 0;
     cnet_tcp_connection *connection = server->connections;
     while (connection != nullptr) {
         cnet_tcp_connection *next = connection->next;
         if (connection->deadline != 0) {
-            const int64_t remaining = connection->deadline - now;
-            if (remaining <= 0) {
+            if (connection->deadline <= now) {
                 disconnect(server, connection);
-            } else if (*timeout < 0 || remaining < *timeout) {
-                *timeout = (int)remaining;
+            } else if (server->earliest_deadline == 0 ||
+                       connection->deadline < server->earliest_deadline) {
+                server->earliest_deadline = connection->deadline;
             }
         }
         connection = next;
@@ -342,7 +354,13 @@ int cnet_tcp_poll(cnet_tcp_server *server, int timeout_ms)
         if (now < 0) {
             return -1;
         }
-        expire_connections(server, now, &timeout_ms);
+        expire_connections(server, now);
+        if (server->earliest_deadline != 0) {
+            const int64_t remaining = server->earliest_deadline - now;
+            if (timeout_ms < 0 || remaining < timeout_ms) {
+                timeout_ms = (int)remaining;
+            }
+        }
     }
     struct epoll_event events[event_batch];
     const int ready = epoll_wait(server->epoll_fd, events, event_batch, timeout_ms);
@@ -369,7 +387,7 @@ int cnet_tcp_poll(cnet_tcp_server *server, int timeout_ms)
         }
     }
     if (server->deadlines) {
-        expire_connections(server, now, &timeout_ms);
+        expire_connections(server, now);
     }
     return 0;
 }

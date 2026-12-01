@@ -28,8 +28,8 @@ struct cnet_http_request {
     cnet_http_slice query;
     cnet_http_slice body;
     size_t field_count;
-    http_field fields[http_max_fields];
     bool close;
+    http_field fields[http_max_fields];
 };
 
 typedef enum {
