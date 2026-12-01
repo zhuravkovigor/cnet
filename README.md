@@ -37,7 +37,7 @@ Run `make stress-http STRESS_SECONDS=60` to try the extended HTTP test. Four con
 
 ## TCP echo benchmark
 
-`make bench` builds optimized CNet, Go, and Rust echo servers and benchmarks them locally. It requires `go`, `rustc`, `taskset`, and at least two available logical CPUs. Each server runs on one logical CPU, while the load generator uses other CPUs. The Go implementation uses one goroutine per connection, and the Rust implementation uses one standard-library thread per connection. The client verifies each response, measures latency, and counts completed round trips. The CSV reports medians across trials for throughput, latency, server CPU usage, and RSS.
+`make bench` builds optimized CNet, Go, and Rust echo servers and benchmarks them locally. It requires `go`, `rustc`, `taskset`, and available CPUs on at least two physical cores. Each server runs on one logical CPU. The load generator uses one logical CPU on each of up to four separate physical cores. The Go implementation uses one goroutine per connection, and the Rust implementation uses one standard-library thread per connection. The client verifies each response, measures latency, and counts completed round trips. The CSV reports medians across trials for throughput, latency, server CPU usage, and RSS.
 
 ```sh
 make bench BENCH_ARGS='--connections 1 16 --size 64 --seconds 2 --trials 3'
@@ -60,7 +60,7 @@ Run the fixed-rate HTTP/1.1 benchmark with GNU Make, Go 1.22 or later, Cargo wit
 make bench-http BENCH_ARGS='--connections 16 --rates 5000 15000 --seconds 2 --trials 3'
 ~~~
 
-CNet, Go net/http, and Rust axum serve the same plaintext response, serialize the same JSON object, and echo the same 1 KiB POST body. Each server gets one logical CPU. The loopback client uses other CPUs and maintains persistent connections with one request in flight per connection. Cargo.lock pins the axum benchmark dependencies.
+CNet, Go net/http, and Rust axum serve the same plaintext response, serialize the same JSON object, and echo the same 1 KiB POST body. Each server gets one logical CPU. The loopback client uses separate physical cores and maintains persistent connections with one request in flight per connection. Cargo.lock pins the axum benchmark dependencies.
 
 The results show median completed requests per second, p50/p95/p99 latency, server CPU usage, RSS, and the percentage of scheduled requests unfinished at the end of the measurement window. Latency includes time spent waiting behind earlier requests on the same connection and is reported for completed requests. Unexpected HTTP responses fail the run. The default rates measure latency at equal load. To estimate sustainable throughput, increase the rates until requests are missed or the latency budget is exceeded, and confirm that the load generator has spare capacity.
 
@@ -72,4 +72,11 @@ The first run on an Intel Core i7-13620H used GCC 15.3, Go 1.27.4, and Rust 1.85
 | JSON | 14.95 | 11.80 | 7.22 |
 | POST | 10.37 | 14.72 | 14.44 |
 
-At 5,000 requests/s, Go had the lowest plaintext p99 and axum had the lowest JSON and POST p99. These short local runs provide a baseline for follow-up measurements.
+At 5,000 requests/s, Go had the lowest plaintext p99 and axum had the lowest JSON and POST p99. The original TCP and HTTP baselines predate physical-core isolation. On the test host, one load-generator CPU shared the server's physical core through simultaneous multithreading.
+
+A JSON follow-up at 15,000 requests/s used three five-second trials per implementation. All three completed about 14,998 requests/s in both configurations. The ranking changed between runs, so use repeated runs on a quiet host before attributing the p99 differences to JSON serialization.
+
+| CPU placement | CNet p99 (ms) | Go p99 (ms) | axum p99 (ms) |
+| --- | ---: | ---: | ---: |
+| Original placement | 10.96 | 8.92 | 26.16 |
+| Separate physical cores | 29.31 | 11.92 | 24.00 |

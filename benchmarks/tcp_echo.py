@@ -7,6 +7,7 @@ import socket
 import statistics
 import subprocess
 import time
+from pathlib import Path
 
 
 @contextlib.contextmanager
@@ -91,11 +92,21 @@ def measure(command, workloads, seconds, server_cpu, client_cpus, worker=measure
     return len(samples) / seconds, p50, p95, p99, cpu_pct, rss
 
 
+def benchmark_cpus():
+    cores = {}
+    for cpu in sorted(os.sched_getaffinity(0)):
+        topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        package = (topology / "physical_package_id").read_text().strip()
+        core = (topology / "core_id").read_text().strip()
+        cores.setdefault((package, core), cpu)
+    cpus = list(cores.values())
+    if len(cpus) < 2:
+        raise RuntimeError("benchmark requires available CPUs on at least two physical cores")
+    return cpus[0], cpus[1:5]
+
+
 def run(args):
-    affinity = sorted(os.sched_getaffinity(0))
-    if len(affinity) < 2:
-        raise RuntimeError("benchmark requires two or more available CPU cores")
-    server_cpu, client_cpus = affinity[0], affinity[1:5]
+    server_cpu, client_cpus = benchmark_cpus()
     print(f"Server CPU {server_cpu}, client CPUs {client_cpus}, {args.size} bytes per round trip",
           flush=True)
     servers = [("CNet", [args.cnet, "0"]), ("Go", [args.go]), ("Rust", [args.rust])]

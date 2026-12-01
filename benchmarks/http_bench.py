@@ -5,7 +5,7 @@ import os
 import statistics
 import time
 
-from tcp_echo import measure
+from tcp_echo import benchmark_cpus, measure
 
 
 PAYLOAD = bytes(range(256)) * 4
@@ -54,10 +54,7 @@ def measure_http(port, workload, start, end, affinity):
 
 
 def run(args):
-    affinity = sorted(os.sched_getaffinity(0))
-    if len(affinity) < 2:
-        raise RuntimeError("benchmark requires at least two available logical CPUs")
-    server_cpu, clients = affinity[0], affinity[1:5]
+    server_cpu, clients = benchmark_cpus()
     servers = [("CNet", [args.cnet, "0"]), ("Go", [args.go]), ("axum", [args.axum])]
     print(f"Server CPU {server_cpu}, client CPUs {clients}, {args.connections} connections",
           flush=True)
