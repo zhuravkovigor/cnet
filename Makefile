@@ -4,6 +4,7 @@ CLANG_FORMAT ?= clang-format-22
 PYTHON ?= python3
 GO ?= go
 RUSTC ?= rustc
+CARGO ?= cargo
 ifeq ($(origin CC),default)
 CC := $(GCC)
 endif
@@ -29,7 +30,7 @@ LIB_OBJECTS := $(BUILD_DIR)/src/tcp.o $(BUILD_DIR)/src/http.o $(BUILD_DIR)/src/h
 OBJECTS := $(LIB_OBJECTS) $(BUILD_DIR)/examples/tcp_echo.o $(BUILD_DIR)/examples/http_server.o
 
 .PHONY: all test format format-check check check-gcc check-clang verify hooks \
-	stress-smoke stress stress-tcp stress-http sanitizer-build bench bench-cnet
+	stress-smoke stress stress-tcp stress-http sanitizer-build bench bench-cnet bench-http bench-http-cnet
 
 all: $(ECHO) $(HTTP)
 
@@ -101,6 +102,20 @@ bench-cnet:
 
 bench: bench-cnet build/bench/go-echo build/bench/rust-echo
 	$(PYTHON) benchmarks/tcp_echo.py build/bench/cnet/tcp-echo build/bench/go-echo build/bench/rust-echo $(BENCH_ARGS)
+
+build/bench/go-http: benchmarks/http.go
+	@mkdir -p "$(@D)"
+	$(GO) build -o "$@" "$<"
+
+build/bench/axum/release/cnet-axum-bench: benchmarks/axum/Cargo.toml benchmarks/axum/Cargo.lock benchmarks/axum/src/main.rs
+	$(CARGO) build --release --locked --manifest-path benchmarks/axum/Cargo.toml --target-dir build/bench/axum
+
+bench-http-cnet:
+	$(MAKE) BUILD_DIR=build/bench/cnet PROFILE_FLAGS='-O3 -DNDEBUG' build/bench/cnet/http-server
+
+bench-http: bench-http-cnet build/bench/go-http build/bench/axum/release/cnet-axum-bench
+	$(PYTHON) benchmarks/http_bench.py build/bench/cnet/http-server build/bench/go-http \
+		build/bench/axum/release/cnet-axum-bench $(BENCH_ARGS)
 
 hooks:
 	git config --local core.hooksPath .githooks

@@ -87,6 +87,14 @@ def check_errors(port):
             assert status == expected and headers[b"connection"] == b"close", (status, expected)
 
 
+def check_json(port):
+    with connect(port) as client, client.makefile("rb") as wire:
+        client.sendall(b"GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        status, headers, body = response(wire)
+        assert status == 200 and headers[b"content-type"] == b"application/json"
+        assert body == b'{"message":"Hello, CNet!","id":23}'
+
+
 def read_stream(wire):
     total = 0
     while True:
@@ -133,6 +141,7 @@ def run(binary):
         check_pipeline(port)
         check_bodies(port)
         check_errors(port)
+        check_json(port)
         check_stream(port)
         for _ in range(64):
             with connect(port) as client:

@@ -70,13 +70,13 @@ def resident_kib(pid):
     raise RuntimeError("server RSS is unavailable")
 
 
-def measure(command, count, size, seconds, server_cpu, client_cpus):
+def measure(command, workloads, seconds, server_cpu, client_cpus, worker=measure_connection):
     with echo_server(command, server_cpu) as (pid, port):
-        with concurrent.futures.ProcessPoolExecutor(max_workers=count) as pool:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=len(workloads)) as pool:
             start = time.monotonic_ns() + 1_000_000_000
             end = start + int(seconds * 1_000_000_000)
-            jobs = [pool.submit(measure_connection, port, size, start, end, client_cpus)
-                    for _ in range(count)]
+            jobs = [pool.submit(worker, port, workload, start, end, client_cpus)
+                    for workload in workloads]
             time.sleep(max(0, (start - time.monotonic_ns()) / 1_000_000_000))
             before = cpu_ticks(pid)
             results = [job.result() for job in jobs]
@@ -105,7 +105,7 @@ def run(args):
         for trial in range(args.trials):
             shift = trial % len(servers)
             for name, command in servers[shift:] + servers[:shift]:
-                result = measure(command, count, args.size, args.seconds, server_cpu, client_cpus)
+                result = measure(command, [args.size] * count, args.seconds, server_cpu, client_cpus)
                 measurements[name].append(result)
         for name, _ in servers:
             medians = [statistics.median(values) for values in zip(*measurements[name])]

@@ -50,4 +50,26 @@ The first local run used an Intel Core i7-13620H with GCC 15.3, Go 1.27.4, and R
 | 1 | 49,517 | 46,620 | 45,442 |
 | 16 | 136,400 | 117,497 | 102,893 |
 
-The benchmark measures TCP round trips over loopback with one request in flight per connection. Measuring HTTP latency and throughput at a fixed request rate requires a separate benchmark.
+The benchmark measures TCP round trips over loopback with one request in flight per connection.
+
+## HTTP benchmark
+
+Run the fixed-rate HTTP/1.1 benchmark with GNU Make, Go 1.22 or later, Cargo with Rust 1.85 or later, Python 3, and taskset.
+
+~~~sh
+make bench-http BENCH_ARGS='--connections 16 --rates 5000 15000 --seconds 2 --trials 3'
+~~~
+
+CNet, Go net/http, and Rust axum serve the same plaintext response, serialize the same JSON object, and echo the same 1 KiB POST body. Each server gets one logical CPU. The loopback client uses other CPUs and maintains persistent connections with one request in flight per connection. Cargo.lock pins the axum benchmark dependencies.
+
+The results show median completed requests per second, p50/p95/p99 latency, server CPU usage, RSS, and the percentage of scheduled requests unfinished at the end of the measurement window. Latency includes time spent waiting behind earlier requests on the same connection and is reported for completed requests. Unexpected HTTP responses fail the run. The default rates measure latency at equal load. To estimate sustainable throughput, increase the rates until requests are missed or the latency budget is exceeded, and confirm that the load generator has spare capacity.
+
+The first run on an Intel Core i7-13620H used GCC 15.3, Go 1.27.4, and Rust 1.85.1 with axum 0.8.9. At 15,000 scheduled requests/s, all implementations completed about 14,995 requests/s. The table shows the median p99 across three two-second trials per scenario.
+
+| Scenario | CNet p99 (ms) | Go p99 (ms) | axum p99 (ms) |
+| --- | ---: | ---: | ---: |
+| Plaintext | 2.47 | 10.44 | 15.79 |
+| JSON | 14.95 | 11.80 | 7.22 |
+| POST | 10.37 | 14.72 | 14.44 |
+
+At 5,000 requests/s, Go had the lowest plaintext p99 and axum had the lowest JSON and POST p99. These short local runs provide a baseline for follow-up measurements.

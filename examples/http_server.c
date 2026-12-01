@@ -47,12 +47,28 @@ static cnet_status stream(const cnet_http_request *request, cnet_http_response *
     return result;
 }
 
+static cnet_status json(const cnet_http_request *request, cnet_http_response *response,
+                        void *context)
+{
+    (void)request;
+    const int *id = context;
+    char body[64];
+    const int length =
+        snprintf(body, sizeof(body), "{\"message\":\"Hello, CNet!\",\"id\":%d}", *id);
+    if (length < 0 || (size_t)length >= sizeof(body)) {
+        return CNET_ERROR;
+    }
+    return cnet_http_response_bytes(response, 200, "application/json", body, (size_t)length);
+}
+
 static cnet_status serve(cnet_http_server *server, uint16_t port)
 {
     static char greeting[] = "Hello, CNet!\n";
+    static int id = 23;
     if (cnet_http_route(server, CNET_HTTP_GET, "/hello", hello, greeting) != CNET_OK ||
         cnet_http_route(server, CNET_HTTP_POST, "/echo", echo, nullptr) != CNET_OK ||
         cnet_http_route(server, CNET_HTTP_GET, "/stream", stream, nullptr) != CNET_OK ||
+        cnet_http_route(server, CNET_HTTP_GET, "/json", json, &id) != CNET_OK ||
         cnet_http_listen(server, "127.0.0.1", port) != CNET_OK ||
         cnet_http_bound_port(server, &port) != CNET_OK || !publish_port(port)) {
         return CNET_ERROR;
