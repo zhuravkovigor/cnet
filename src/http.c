@@ -14,6 +14,15 @@
 enum { content_type_capacity = 128, response_header_capacity = 512 };
 
 #ifdef CNET_HTTP_TIMING
+enum { trace_capacity = 8192 };
+
+typedef struct {
+    uint32_t id;
+    uint64_t read_ns;
+    uint64_t queued_ns;
+    uint64_t sent_ns;
+} timing_trace;
+
 typedef struct {
     uint64_t buckets[64];
     uint64_t count;
@@ -86,6 +95,8 @@ struct cnet_http_server {
     timing_histogram handler_time;
     timing_histogram service_time;
     timing_histogram queue_time;
+    timing_trace traces[trace_capacity];
+    size_t trace_count;
 #endif
 };
 
@@ -253,8 +264,7 @@ static const char *response_date(cnet_http_server *server)
 }
 
 static bool queue_response(cnet_http_server *server, cnet_tcp_connection *connection,
-                           const cnet_http_response *response, bool head, bool close,
-                           const char *allow)
+                           cnet_http_response *response, bool head, bool close, const char *allow)
 {
     const bool length_allowed = response->status != 204 && response->status != 304;
     char content_length[48] = "";
@@ -281,9 +291,12 @@ static bool queue_response(cnet_http_server *server, cnet_tcp_connection *connec
     if (length < 0 || (size_t)length >= sizeof(header)) {
         return false;
     }
-    if (cnet_tcp_send(connection, header, (size_t)length) == -1 ||
-        (!head && !streaming && length_allowed &&
-         cnet_tcp_send(connection, response->body, response->length) == -1)) {
+    const size_t body_length = !head && !streaming && length_allowed ? response->length : 0;
+#ifdef CNET_HTTP_TIMING
+    http_parser *parser = cnet_tcp_connection_context(connection);
+    parser->queued_ns = timing_now();
+#endif
+    if (cnet_tcp_send_pair(connection, header, (size_t)length, response->body, body_length) == -1) {
         return false;
     }
     if (close && (!streaming || head)) {
@@ -330,6 +343,25 @@ static const http_route *match_route(const cnet_http_server *server,
     }
     return request->method == CNET_HTTP_HEAD ? head_fallback : nullptr;
 }
+
+#ifdef CNET_HTTP_TIMING
+static uint32_t request_trace_id(const cnet_http_request *request)
+{
+    const cnet_http_slice field = cnet_http_request_header(request, "X-CNet-Trace");
+    if (field.length > 9) {
+        return 0;
+    }
+    uint32_t id = 0;
+    for (size_t index = 0; index < field.length; ++index) {
+        const char digit = field.data[index];
+        if (digit < '0' || digit > '9') {
+            return 0;
+        }
+        id = id * 10 + (uint32_t)(digit - '0');
+    }
+    return id;
+}
+#endif
 
 static bool advance(cnet_tcp_connection *connection, cnet_http_server *server)
 {
@@ -388,12 +420,13 @@ static bool advance(cnet_tcp_connection *connection, cnet_http_server *server)
             allowed_methods(allow, allowed);
         }
     }
+#ifdef CNET_HTTP_TIMING
+    parser->trace_id = status == 200 ? request_trace_id(&parser->request) : 0;
+#endif
     const bool queued = queue_response(server, connection, &response, head, close, allow);
 #ifdef CNET_HTTP_TIMING
     if (queued) {
-        const uint64_t now = timing_now();
-        record_timing(&server->service_time, service_started, now);
-        parser->queued_ns = now;
+        record_timing(&server->service_time, service_started, parser->queued_ns);
     }
 #endif
     if (queued && !head && response.stream.read != nullptr) {
@@ -431,6 +464,9 @@ static bool http_data(cnet_tcp_connection *connection, const void *data, size_t 
 {
     cnet_http_server *server = context;
     http_parser *parser = cnet_tcp_connection_context(connection);
+#ifdef CNET_HTTP_TIMING
+    parser->read_ns = timing_now();
+#endif
     if (parser->idle) {
         parser->idle = false;
         if (!cnet_tcp_set_deadline(connection, server->timeouts.headers_ms)) {
@@ -438,7 +474,7 @@ static bool http_data(cnet_tcp_connection *connection, const void *data, size_t 
         }
     }
     if (length > sizeof(parser->input) - parser->length) {
-        const cnet_http_response response = {.status = 413};
+        cnet_http_response response = {.status = 413};
         return queue_response(server, connection, &response, false, true, "");
     }
     memcpy(parser->input + parser->length, data, length);
@@ -479,7 +515,14 @@ static bool http_drain(cnet_tcp_connection *connection, void *context)
     http_parser *parser = cnet_tcp_connection_context(connection);
 #ifdef CNET_HTTP_TIMING
     if (parser->queued_ns != 0) {
-        record_timing(&server->queue_time, parser->queued_ns, timing_now());
+        const uint64_t now = timing_now();
+        record_timing(&server->queue_time, parser->queued_ns, now);
+        if (parser->trace_id != 0) {
+            server->traces[server->trace_count % trace_capacity] =
+                (timing_trace){parser->trace_id, parser->read_ns, parser->queued_ns, now};
+            ++server->trace_count;
+            parser->trace_id = 0;
+        }
         parser->queued_ns = 0;
     }
 #endif
@@ -539,6 +582,13 @@ void cnet_http_server_destroy(cnet_http_server *server)
     print_timing("handler", &server->handler_time);
     print_timing("service_to_queue", &server->service_time);
     print_timing("queue_to_socket", &server->queue_time);
+    const size_t first =
+        server->trace_count > trace_capacity ? server->trace_count - trace_capacity : 0;
+    for (size_t index = first; index < server->trace_count; ++index) {
+        const timing_trace *trace = &server->traces[index % trace_capacity];
+        fprintf(stderr, "CNET_HTTP_TRACE,%" PRIu32 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+                trace->id, trace->read_ns, trace->queued_ns, trace->sent_ns);
+    }
 #endif
     cnet_tcp_server_destroy(server->transport);
     while (server->routes != nullptr) {

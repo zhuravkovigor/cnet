@@ -87,6 +87,20 @@ A JSON follow-up at 15,000 requests/s used three five-second trials per implemen
 
 The client records dispatch delay from the planned send time to the start of the HTTP call, then records round-trip time through response validation. For the slowest 1% of completed requests, it reports the median share of latency spent before dispatch. The server records handler time, final parsing and response construction through enqueue, and the time from enqueue until the response is handed to the TCP socket. Server percentiles are upper bounds from power-of-two histogram buckets and include warm-up. They do not include time waiting for the initial socket read or delivery to the client. Instrumentation is compiled out of the regular build.
 
+Run `make bench-http-timing BENCH_ARGS='--trace --seconds 3'` to correlate client and server timestamps on one connection. The trace shows its slowest completed request, the two immediately preceding requests, and the longest round trip among up to 32 preceding requests. The server keeps the most recent 8,192 tagged responses. Dispatch-to-read includes client-side request preparation, socket delivery, and any time before the server reads the request. Socket-to-completion includes client delivery and validation.
+
+#### Compare at a latency budget
+
+```sh
+make bench-http BENCH_ARGS='--scenarios json --rates 10000 15000 25000 30000 35000 40000 --seconds 3 --trials 3 --p99-budget-ms 20 --max-missed-pct 1'
+```
+
+The benchmark reports the highest tested rate that met both limits in every trial, together with the passing rates. A zero denotes that no tested rate passed. This reports a result on the specified rate grid. A server that passes the highest rate still needs higher-rate trials to establish its limit.
+
+In the local JSON comparison with 16 connections, CNet and axum met a 20 ms p99 and 1% unfinished-request budget in every trial at all tested rates through 25,000 requests/s. Go also passed at 30,000. At 35,000, CNet's median p99 was 12.19 ms, but at least one trial exceeded the budget. The 30,000 and 35,000 steps were measured in a separate session with the same configuration.
+
+A separate alternating comparison at 15,000 requests/s measured a median p99 of 3.30 ms before the CNet `sendmsg` change and 3.24 ms after it. These short trials did not establish a repeatable speedup from that change alone.
+
 In the first instrumented JSON run, the three trials showed a median dispatch share of 98.1% to 99.6% within the slowest 1% of requests. Server-side p99 was at most 2.05 microseconds in the handler, 16.38 microseconds from final parsing through enqueue, and 65.53 microseconds from enqueue through socket write. Dispatch includes waiting for an earlier response on the same connection, so this measurement alone cannot identify what started the backlog.
 
 #### Effect of connection count

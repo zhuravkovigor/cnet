@@ -26,6 +26,8 @@ struct cnet_tcp_connection {
     cnet_tcp_connection *previous;
     void *context;
     bool closing;
+    bool reading;
+    bool inline_attempted;
     int64_t deadline;
     cnet_tcp_server *server;
     size_t written;
@@ -166,6 +168,41 @@ int cnet_tcp_send(cnet_tcp_connection *connection, const void *data, size_t leng
     return 0;
 }
 
+int cnet_tcp_send_pair(cnet_tcp_connection *connection, void *first, size_t first_length,
+                       void *second, size_t second_length)
+{
+    const size_t available = sizeof(connection->output) - connection->queued;
+    if (connection->closing || first_length > available ||
+        second_length > available - first_length) {
+        errno = connection->closing ? EPIPE : EAGAIN;
+        return -1;
+    }
+    size_t sent = 0;
+    if (connection->reading && !connection->inline_attempted && connection->queued == 0) {
+        struct iovec buffers[] = {{first, first_length}, {second, second_length}};
+        const struct msghdr message = {.msg_iov = buffers,
+                                       .msg_iovlen = second_length == 0 ? 1U : 2U};
+        connection->inline_attempted = true;
+        const ssize_t result = sendmsg(connection->fd, &message, MSG_NOSIGNAL);
+        if (result < 0 && errno != EAGAIN && errno != EINTR) {
+            return -1;
+        }
+        if (result > 0) {
+            sent = (size_t)result;
+        }
+    }
+    if (sent < first_length) {
+        if (cnet_tcp_send(connection, (char *)first + sent, first_length - sent) == -1) {
+            return -1;
+        }
+        sent = first_length;
+    }
+    const size_t body_sent = sent - first_length;
+    return body_sent == second_length
+               ? 0
+               : cnet_tcp_send(connection, (char *)second + body_sent, second_length - body_sent);
+}
+
 void cnet_tcp_close_after_send(cnet_tcp_connection *connection) { connection->closing = true; }
 
 void cnet_tcp_connection_set_context(cnet_tcp_connection *connection, void *context)
@@ -197,6 +234,8 @@ static int add_connection(cnet_tcp_server *server, int fd)
     connection->fd = fd;
     connection->context = nullptr;
     connection->closing = false;
+    connection->reading = false;
+    connection->inline_attempted = false;
     connection->deadline = 0;
     connection->server = server;
     connection->written = 0;
@@ -247,7 +286,11 @@ static bool read_data(const cnet_tcp_server *server, cnet_tcp_connection *connec
     unsigned char buffer[read_capacity];
     const ssize_t received = recv(connection->fd, buffer, sizeof(buffer), 0);
     if (received > 0) {
-        return server->handlers.on_data(connection, buffer, (size_t)received, server->context);
+        connection->reading = true;
+        const bool accepted =
+            server->handlers.on_data(connection, buffer, (size_t)received, server->context);
+        connection->reading = false;
+        return accepted;
     }
     return received == -1 && (errno == EAGAIN || errno == EINTR);
 }
@@ -271,6 +314,7 @@ static bool process_connection(const cnet_tcp_server *server, cnet_tcp_connectio
                                uint32_t events)
 {
     const uint32_t before = connection_interest(connection);
+    connection->inline_attempted = false;
     if ((events & (EPOLLERR | EPOLLHUP)) != 0) {
         return false;
     }
@@ -278,8 +322,8 @@ static bool process_connection(const cnet_tcp_server *server, cnet_tcp_connectio
         !read_data(server, connection)) {
         return false;
     }
-    if (connection->queued != 0) {
-        if (!write_data(connection)) {
+    if (connection->queued != 0 || connection->inline_attempted) {
+        if (!connection->inline_attempted && !write_data(connection)) {
             return false;
         }
         if (connection->queued == 0 && !connection->closing &&
